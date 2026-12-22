@@ -11,6 +11,10 @@ together with `run_pipeline.py`:
 
 1. **Translation** (`src/pipeline/translation.py`) – sends documents to the
    Zia translation service and saves the translated Markdown/PDF output.
+   Pass `--output-format text` to use the synchronous `/text` SSE endpoint
+   instead of the async job endpoint; the streamed per-page text is still
+   saved as Markdown (with a `_fmt-text_` tag in the filename) so it can be
+   evaluated the same way as `/md` output.
 2. **Evaluation** (`src/pipeline/evaluation.py`) – compares each translation
    against its original document with a vision/language model judge and
    produces a scored JSON result.
@@ -63,6 +67,13 @@ uv run src/pipeline/run_pipeline.py --input <file-or-folder> --target-language <
 
 ```bash
 uv run src/pipeline/translation.py --input <file-or-folder> --target-language <lang> --strategy <single|dual> --output <folder>
+```
+
+Use the `/text` streaming endpoint instead of the default async `/md` job
+endpoint by adding `--output-format text`:
+
+```bash
+uv run src/pipeline/translation.py --input <file-or-folder> --target-language <lang> --strategy <single|dual> --output-format text --output <folder>
 ```
 
 ### Evaluate translations

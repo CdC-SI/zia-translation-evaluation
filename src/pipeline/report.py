@@ -645,8 +645,8 @@ def render_report_section(entry: ReportEntry) -> str:
         f"## 📄 {entry.name}",
         "",
         f"**Strategy:** {entry.strategy}  ",
-        f"**Document MQM Score:** {entry.final_score:.2f}  |  "
-        f"**Quality Gate:** {gate_display}  ",
+        f"**Document MQM Score:** {format(entry.final_score, '.2f') if entry.final_score is not None else 'N/A'}  |  "
+        f"**Quality Gate:** {'⚠️ UNSCORABLE' if entry.quality_gate == 'UNSCORABLE' else gate_display}  ",
         f"**Pages Evaluated:** {entry.pages_evaluated}  |  "
         f"**Total Penalty:** {entry.total_penalty}  |  "
         f"**Total Words:** {entry.total_words}",
@@ -654,15 +654,25 @@ def render_report_section(entry: ReportEntry) -> str:
         "<details>",
         "<summary>MQM Score Calculation</summary>",
         "",
-        "```",
-        f"normalized_penalty = (total_penalty / total_words) * 1000",
-        f"                   = ({entry.total_penalty} / {entry.total_words}) * 1000",
-        f"                   = {entry.normalized_penalty}",
-        "",
-        f"final_score = max(0.0, 100.0 - normalized_penalty)",
-        f"            = max(0.0, 100.0 - {entry.normalized_penalty})",
-        f"            = {entry.final_score:.2f}",
-        "```",
+        *(
+            [
+                "```",
+                "normalized_penalty = (total_penalty / total_words) * 1000",
+                f"                   = ({entry.total_penalty} / {entry.total_words}) * 1000",
+                f"                   = {entry.normalized_penalty}",
+                "",
+                "final_score = max(0.0, 100.0 - normalized_penalty)",
+                f"            = max(0.0, 100.0 - {entry.normalized_penalty})",
+                f"            = {entry.final_score:.2f}",
+                "```",
+            ]
+            if entry.total_words > 0 and entry.final_score is not None
+            else [
+                "MQM score unavailable: nonzero penalties with no positive word count."
+                if entry.final_score is None
+                else "No words and no penalties: score is 100 (PASS)."
+            ]
+        ),
         "",
         "</details>",
         "",

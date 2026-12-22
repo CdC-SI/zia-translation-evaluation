@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import json
 import logging
 import os
 import sys
@@ -51,7 +52,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import requests
 from dotenv import load_dotenv
@@ -62,6 +63,11 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 load_dotenv(_PROJECT_ROOT / ".env")
+
+# Reuse the same page-break marker evaluation.py splits translated Markdown on,
+# so a markdown file built from /text SSE events is indistinguishable from one
+# produced by the /md endpoint.
+from src.pipeline.evaluation import MD_PAGE_BREAK
 
 # --- Defaults ---------------------------------------------------------------
 # Every DEFAULT_* value can be overridden via an environment variable of the
@@ -84,10 +90,12 @@ STATUS_PROCESSING = "PROCESSING"
 STATUS_COMPLETED = "COMPLETED"
 STATUS_FAILED = "FAILED"
 
-# If the result of the translation should be in markdown or PDF format.
+# If the result of the translation should be in markdown, PDF or streamed text
+# (SSE) format.
 class OutputFormat(StrEnum):
     MD = "md"
     PDF = "pdf"
+    TEXT = "text"
 
 class Strategy(StrEnum):
     SINGLE = "single"
@@ -113,6 +121,11 @@ class TranslationResult:
     output: Optional[Path]
     ok: bool
     detail: str = ""
+
+
+class TranslationStreamError(Exception):
+    """Raised when the ``/text`` SSE stream reports an ``error`` event, or ends
+    without ever sending a ``complete`` event."""
 
 
 # --- File helpers -----------------------------------------------------------
@@ -182,14 +195,24 @@ def build_output_name(
     strategy: str,
     run_date: str,
     output_suffix: str,
+    format_tag: Optional[str] = None,
 ) -> str:
-    """Build ``{stem}_target-{language}_{strategy}_{date}{suffix}`` for ``source``."""
+    """Build ``{stem}_target-{language}_{strategy}_{date}{suffix}`` for ``source``.
+
+    When ``format_tag`` is given, an extra ``fmt-{format_tag}`` segment is
+    inserted between ``strategy`` and ``date`` (e.g. so a ``/text``-endpoint
+    markdown output never collides with / overwrites a same-named ``/md``
+    output produced into the same directory). Omitting it keeps the filename
+    identical to today's ``md``/``pdf`` naming.
+    """
     parts = [
         source.stem,
         f"target-{sanitize(target_language)}",
         sanitize(strategy),
-        sanitize(run_date),
     ]
+    if format_tag:
+        parts.append(f"fmt-{sanitize(format_tag)}")
+    parts.append(sanitize(run_date))
     return "_".join(parts) + output_suffix
 
 
@@ -372,6 +395,147 @@ def download_translated_file(
         raise
 
 
+# --- /text SSE streaming -----------------------------------------------------
+
+def parse_sse_stream(lines: Iterable[Optional[str]]) -> Iterator[Tuple[str, dict]]:
+    """Parse a raw SSE line stream into ``(event, payload)`` pairs.
+
+    Expects lines as produced by ``requests.Response.iter_lines(decode_unicode=True)``:
+    an ``event:`` line, a ``data:`` line, then a blank line terminating the
+    message. Comment lines (starting with ``:``) are ignored. A message whose
+    ``data:`` line is not valid JSON is logged and skipped rather than raising,
+    so a single malformed message cannot abort an otherwise healthy stream.
+    Yields every event type verbatim (``token``, ``page``, ``complete``,
+    ``error``, ...); callers decide which to act on.
+    """
+    event: Optional[str] = None
+    data_line: Optional[str] = None
+    for raw_line in lines:
+        if raw_line is None:
+            continue
+        if raw_line.startswith(":"):
+            continue  # SSE comment/keep-alive line.
+        if raw_line.startswith("event:"):
+            event = raw_line[len("event:"):].strip()
+        elif raw_line.startswith("data:"):
+            data_line = raw_line[len("data:"):].strip()
+        elif raw_line == "":
+            # Blank line terminates one SSE message.
+            if event and data_line:
+                try:
+                    payload = json.loads(data_line)
+                except json.JSONDecodeError:
+                    logger.warning(
+                        "Could not decode SSE 'data:' payload for event %r: %s", event, data_line
+                    )
+                else:
+                    yield event, payload
+            event, data_line = None, None
+
+
+def collect_text_translation(response: requests.Response) -> Tuple[Dict[int, str], int]:
+    """Consume a ``/text`` SSE response and return ``(pages_text, total_pages)``.
+
+    Only ``page`` events are used to build the per-page text (``token`` events
+    are incremental chunks meant for live display and are intentionally
+    ignored here). Raises ``TranslationStreamError`` if the server emits an
+    ``error`` event, or if the stream ends without ever sending a ``complete``
+    event. Any page number in ``1..total_pages`` that never received a
+    ``page`` event is filled in as ``""`` (with a warning) so downstream page
+    numbering stays contiguous.
+    """
+    pages_text: Dict[int, str] = {}
+    total_pages: Optional[int] = None
+
+    for event, payload in parse_sse_stream(response.iter_lines(decode_unicode=True)):
+        if event == "page":
+            pages_text[int(payload["pageNumber"])] = payload.get("text", "")
+        elif event == "complete":
+            total_pages = int(payload["totalPages"])
+        elif event == "error":
+            raise TranslationStreamError(payload.get("message", "stream reported an error"))
+        # "token" events are ignored: production only needs the final per-page text.
+
+    if total_pages is None:
+        raise TranslationStreamError("stream ended without a 'complete' event")
+
+    for page_number in range(1, total_pages + 1):
+        if page_number not in pages_text:
+            logger.warning("No 'page' event received for page %d; treating as empty", page_number)
+            pages_text[page_number] = ""
+
+    return pages_text, total_pages
+
+
+def build_markdown_from_pages(pages_text: Dict[int, str], total_pages: int) -> str:
+    """Join per-page text into a single Markdown document.
+
+    Uses the same ``MD_PAGE_BREAK`` divider evaluation.py's
+    ``split_markdown_pages`` splits on, so the result is indistinguishable
+    from a ``/md``-endpoint translation.
+    """
+    ordered_pages = [pages_text[page_number] for page_number in range(1, total_pages + 1)]
+    return f"\n{MD_PAGE_BREAK}\n".join(ordered_pages)
+
+
+def _translate_one_text(
+    session: requests.Session,
+    source: Path,
+    *,
+    translation_url: str,
+    target_language: str,
+    strategy: str,
+    run_date: str,
+    output: Path,
+    content_type: str,
+    request_timeout: float,
+) -> TranslationResult:
+    """Translate ``source`` via the synchronous ``/text`` SSE endpoint.
+
+    Unlike the async job flow, this is a single POST whose response body
+    *is* the result (a stream of SSE events) — there is no jobId, no
+    polling, and no separate download step.
+    """
+    try:
+        with source.open("rb") as handle:
+            response = session.post(
+                translation_url,
+                files={"file": (source.name, handle, content_type)},
+                data={"targetLanguage": target_language, "strategy": strategy},
+                stream=True,
+                timeout=(request_timeout, None),
+            )
+            if response.status_code >= 400:
+                snippet = response.text[:200].replace("\n", " ")
+                return TranslationResult(
+                    source,
+                    None,
+                    False,
+                    f"server returned HTTP {response.status_code}: {snippet}",
+                )
+            pages_text, total_pages = collect_text_translation(response)
+    except requests.RequestException as exc:
+        return TranslationResult(source, None, False, f"request failed: {exc}")
+    except TranslationStreamError as exc:
+        return TranslationResult(source, None, False, f"stream failed: {exc}")
+
+    markdown = build_markdown_from_pages(pages_text, total_pages)
+
+    dest_path = output / build_output_name(
+        source, target_language, strategy, run_date, ".md", format_tag="text"
+    )
+    tmp_path = dest_path.with_name(dest_path.name + ".part")
+    try:
+        tmp_path.write_text(markdown, encoding="utf-8")
+        tmp_path.replace(dest_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    logger.info("Successfully streamed %s (%d page(s)) to %s", source.name, total_pages, dest_path)
+    return TranslationResult(source, dest_path, True, f"Successfully translated {source.name}")
+
+
 def translate_one(
     session: requests.Session,
     source: Path,
@@ -409,6 +573,19 @@ def translate_one(
     content_type = mime_types.get(source.suffix.lower(), "application/octet-stream")
 
     translation_url = build_translation_url(url, output_format)
+
+    if output_format == OutputFormat.TEXT:
+        return _translate_one_text(
+            session,
+            source,
+            translation_url=translation_url,
+            target_language=target_language,
+            strategy=strategy,
+            run_date=run_date,
+            output=output,
+            content_type=content_type,
+            request_timeout=request_timeout,
+        )
 
     try:
         with source.open("rb") as handle:
@@ -597,7 +774,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=OutputFormat,
         choices=list(OutputFormat),
         default=OutputFormat.MD,
-        help="Output format sent to the endpoint as 'outputFormat' (MD or PDF).",
+        help="Output format sent to the endpoint as 'outputFormat' (md or pdf), "
+        "or 'text' to call the synchronous /text SSE endpoint instead and "
+        "write the streamed per-page text into a Markdown file.",
     )
     parser.add_argument(
         "-o",

@@ -80,7 +80,7 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic import ValidationError
 
-from src.pipeline.schemas import LLMPageReport, ParsedPageReport
+from src.pipeline.schemas import ErrorType, LLMPageReport, ParsedPageReport
 from src.pipeline.word_count import count_plain_words, count_translation_words
 
 # Load environment variables from a `.env` file (if present) before defaults
@@ -522,6 +522,48 @@ def parse_and_validate_report(
         return None
 
 
+def validate_error_evidence(
+    report: ParsedPageReport, translated_text: str
+) -> ParsedPageReport:
+    """Drop any error whose quoted target-side evidence was not actually
+    found in the translated page text.
+
+    An LLM judge can make a subjective quality assessment, but it must never
+    be allowed to invent the evidence that assessment is based on.
+    ``location.target_substring`` is supposed to be a verbatim quote copied
+    from ``TRANSLATED_DOCUMENT`` (see the system prompt); if that substring
+    cannot be found anywhere in the actual translated text, the model
+    fabricated it rather than quoting it — e.g. an ``UNTRANSLATED`` error
+    with a ``target_substring`` identical to the source, "found" in a page
+    whose translated Markdown is empty. Such errors are dropped (and
+    logged) rather than silently contributing a penalty computed from
+    invented evidence.
+
+    ``OMISSION`` errors (and any error with an empty ``target_substring``,
+    which the schema explicitly allows only for ``OMISSION``) are exempt:
+    an empty target side is the expected, legitimate shape of that error
+    type, not a quote to verify.
+    """
+    for segment in report.segments:
+        kept: list = []
+        for error in segment.errors:
+            target_substring = error.location.target_substring
+            if error.type == ErrorType.OMISSION or not target_substring:
+                kept.append(error)
+                continue
+            if target_substring in translated_text:
+                kept.append(error)
+            else:
+                logger.warning(
+                    "Page %d, segment %r, error %s: dropping error with "
+                    "fabricated evidence; target_substring %r was not found "
+                    "in the translated document.",
+                    report.page, segment.segment_id, error.error_id, target_substring,
+                )
+        segment.errors = kept
+    return report
+
+
 # --- Model call -------------------------------------------------------------
 
 async def request_evaluation(
@@ -731,6 +773,7 @@ async def evaluate_pair(
             failed_pages.append(page_num)
             continue
 
+        report = validate_error_evidence(report, trans_text)
         page_reports.append(report)
 
     if not page_reports:
@@ -840,6 +883,23 @@ async def run_batch(args: argparse.Namespace) -> int:
     if not originals:
         logger.error("No PDF/PNG files found in original directory: %s", args.original)
         return 2
+
+    # Reject duplicate source stems up front, mirroring translation.py's
+    # find_duplicate_stems() check. Two originals sharing a stem (e.g.
+    # invoice.pdf and invoice.png) would both match the same translated
+    # Markdown files via find_matching_translations() and write reports
+    # using the same translation stem + batch run_date, so the second
+    # evaluation would silently overwrite the first's report while
+    # potentially comparing it against the wrong source image.
+    seen_stems: set[str] = set()
+    for original in originals:
+        if original.stem in seen_stems:
+            logger.error(
+                "Duplicate original stem %r; rename one source before evaluation.",
+                original.stem,
+            )
+            return 2
+        seen_stems.add(original.stem)
 
     try:
         system_prompt = load_prompt(args.prompt)

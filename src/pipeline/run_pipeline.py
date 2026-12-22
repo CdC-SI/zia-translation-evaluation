@@ -307,10 +307,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--output-format",
         dest="output_format",
         default="md",
-        choices=["md"],
+        choices=["md", "text"],
         help="Output format requested from the translation endpoint. Restricted "
-        "to 'md' because the evaluation step only discovers and reads "
-        "Markdown translations; use translation.py directly for PDF output.",
+        "to 'md' and 'text' because the evaluation step only discovers and "
+        "reads Markdown translations ('text' streams the synchronous /text "
+        "SSE endpoint and writes the result as Markdown too); use "
+        "translation.py directly for PDF output.",
     )
     parser.add_argument(
         "--translation-arg",

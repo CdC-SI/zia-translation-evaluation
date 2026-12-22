@@ -43,10 +43,22 @@ Notes:
   `EXPECTED_TARGET_LANGUAGE` — a language mismatch must be reported only via
   the `MISTRANSLATION` / `CRITICAL` error described above, never by changing
   this field.
+- `location.target_substring` MUST be a verbatim quote copied from
+  `TRANSLATED_DOCUMENT` — never invent, reconstruct, or infer text that is
+  not actually present there, even if you can see corresponding text in
+  `ORIGINAL_DOCUMENT`'s page image. If `TRANSLATED_DOCUMENT` is empty or
+  blank, the only error type you may report for missing content is
+  `OMISSION` (with an empty `target_substring`, as required by the schema);
+  you MUST NOT report `UNTRANSLATED` or any other error type backed by a
+  `target_substring` quote, since no such text exists to quote. An empty
+  `TRANSLATED_DOCUMENT` for a source page that itself has no translatable
+  text (e.g. a photo with no caption or only decorative content) is correct
+  and must receive zero errors.
 
 ---
 
 ## MQM Error Dimensions
+
 
 ### ACC — Accuracy
 - `MISTRANSLATION`: translated text conveys a different meaning.
