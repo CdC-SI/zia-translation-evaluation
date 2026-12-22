@@ -42,6 +42,7 @@ import statistics
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
@@ -159,9 +160,9 @@ class ReportEntry:
     minor_count: int
     major_count: int
     critical_count: int
-    final_score: float
+    final_score: Optional[float]
     quality_gate: str
-    normalized_penalty: float = 0.0
+    normalized_penalty: Optional[float] = 0.0
     errors: "list[ErrorRecord]" = field(default_factory=list)
     judge_model: str = "unknown"
     prompt_hash: str = "unknown"
@@ -179,14 +180,32 @@ def compute_document_mqm_score(total_penalty: int, total_words: int) -> dict[str
 
         Final MQM Score = max(0, 100 − (ΣPenalty / ΣWords × 1000))
 
-    Falls back to the raw penalty when no word count is available so a
-    missing ``translation_word_count`` never raises a ``ZeroDivisionError``.
+    A missing or zero word count has no denominator to normalize against —
+    treating the raw penalty count as if it were already "per 1,000 words"
+    (the prior behaviour) silently understates the severity of any errors
+    found (e.g. a single CRITICAL error on a zero-word report would yield a
+    passing 75/PASS despite there being no evidence to justify that score).
+    Such reports are marked unscorable instead of being assigned a numeric
+    score and quality gate — *unless* there is also no penalty at all (e.g.
+    a blank/image-only document with no extractable text, correctly
+    translated as empty, has nothing to penalize): that combination is a
+    legitimate trivial case, not a sign of a missing/broken word count, so
+    it is reported as a clean 100/PASS rather than unscorable.
     """
-    if total_words > 0:
-        normalized_penalty = (total_penalty / total_words) * 1000
-    else:
-        normalized_penalty = float(total_penalty)
+    if total_words <= 0:
+        if total_penalty <= 0:
+            return {
+                "final_score": 100.0,
+                "quality_gate": "PASS",
+                "normalized_penalty": 0.0,
+            }
+        return {
+            "final_score": None,
+            "quality_gate": "UNSCORABLE",
+            "normalized_penalty": None,
+        }
 
+    normalized_penalty = (total_penalty / total_words) * 1000
     final_score = max(0.0, 100.0 - normalized_penalty)
     quality_gate = "PASS" if final_score >= QUALITY_GATE_THRESHOLD else "FAIL"
 
@@ -552,13 +571,18 @@ def render_global_summary_table(entries: "list[ReportEntry]") -> str:
 
     rows: "list[list[Any]]" = []
     for entry in entries:
-        gate_display = "✅ PASS" if entry.quality_gate == "PASS" else "❌ FAIL"
+        if entry.quality_gate == "UNSCORABLE":
+            gate_display = "⚠️ UNSCORABLE"
+            score_display = "N/A"
+        else:
+            gate_display = "✅ PASS" if entry.quality_gate == "PASS" else "❌ FAIL"
+            score_display = f"{entry.final_score:.2f}"
         reliability = compute_sample_reliability(entry.total_words)
         rows.append([
             entry.name[:30],  # Truncated to keep the summary table readable.
             entry.strategy,
             entry.pages_evaluated,
-            f"{entry.final_score:.2f}",
+            score_display,
             reliability,
             gate_display,
             entry.total_penalty,
@@ -570,14 +594,21 @@ def render_global_summary_table(entries: "list[ReportEntry]") -> str:
 
     # ── Footer: Document MQM Score → mean; error counts → sum. ─────────────
     # Pages / Total Penalty / Total Words are also summed since the row is
-    # explicitly a "TOTAL" row for every count-like column.
-    mean_score = statistics.fmean(entry.final_score for entry in entries)
+    # explicitly a "TOTAL" row for every count-like column. Unscorable
+    # entries (no word count) are excluded from the mean since they have no
+    # numeric score to average in.
+    scorable_scores = [
+        entry.final_score for entry in entries if entry.final_score is not None
+    ]
+    mean_score_display = (
+        f"{statistics.fmean(scorable_scores):.2f}" if scorable_scores else "N/A"
+    )
     total_words_all = sum(entry.total_words for entry in entries)
     rows.append([
         _bold("TOTAL / AVERAGE"),
         _bold("—"),
         _bold(sum(entry.pages_evaluated for entry in entries)),
-        _bold(f"{mean_score:.2f}"),
+        _bold(mean_score_display),
         _bold(compute_sample_reliability(total_words_all)),
         _bold("—"),
         _bold(sum(entry.total_penalty for entry in entries)),
@@ -747,7 +778,12 @@ def markdown_to_html(markdown_text: str, title: str = "Report") -> str:
         extensions=["tables", "fenced_code", "sane_lists"],
     )
     body = _sanitize_html(body)
-    return _HTML_TEMPLATE.format(title=title, body=body)
+    # The body goes through bleach sanitization above, but the title is
+    # interpolated as plain text directly into the <title> element, which is
+    # not HTML-escaped by the template. A caller-supplied title containing
+    # "</title><script>...</script>" would otherwise inject executable HTML
+    # even though the body is sanitized — so escape it before formatting.
+    return _HTML_TEMPLATE.format(title=escape(title), body=body)
 
 
 def write_html_file(html: str, output_path: Path) -> Path:

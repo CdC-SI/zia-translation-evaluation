@@ -77,8 +77,7 @@ def ensure_output_dir(output: Path) -> None:
 
 
 def ensure_subdirs(output: Path, run_date: str) -> tuple[Path, Path, Path]:
-    """Create (if missing) and return this run's isolated
-    translations/evaluations/reports sub-folders.
+    """Create this run's isolated translations/evaluations/reports sub-folders.
 
     Nested under a ``run_date``-named directory so each invocation's
     intermediate artifacts are isolated from any prior run sharing the same
@@ -86,8 +85,20 @@ def ensure_subdirs(output: Path, run_date: str) -> tuple[Path, Path, Path]:
     historical matching translation and reporting would load every existing
     JSON, reevaluating old translations and inflating/skewing the averages
     with artifacts from unrelated runs.
+
+    ``run_date`` only has second precision, so two invocations sharing
+    ``--output`` and starting within the same second would otherwise reuse
+    the same ``run_dir`` and silently interleave/overwrite each other's
+    translations and evaluations. The run root is therefore created
+    atomically with ``exist_ok=False``, raising immediately if another run
+    already claimed this ``run_date`` rather than quietly sharing it.
+
+    Raises:
+        FileExistsError: if ``run_dir`` already exists (e.g. a concurrent
+            invocation started within the same second).
     """
     run_dir = output / run_date
+    run_dir.mkdir(parents=True, exist_ok=False)
     translations_dir = run_dir / TRANSLATIONS_SUBDIR
     evaluations_dir = run_dir / EVALUATIONS_SUBDIR
     reports_dir = run_dir / REPORTS_SUBDIR
@@ -336,7 +347,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     try:
         return asyncio.run(run(args))
-    except (FileNotFoundError, NotADirectoryError) as exc:
+    except (FileNotFoundError, NotADirectoryError, FileExistsError) as exc:
         logger.error(str(exc))
         return 2
 

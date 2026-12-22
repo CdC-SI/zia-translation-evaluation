@@ -218,21 +218,29 @@ def find_original_files(directory: Path) -> list[Path]:
 def find_matching_translations(original_stem: str, translated_dir: Path) -> list[Path]:
     """Return every Markdown file in ``translated_dir`` matching ``original_stem``.
 
-    A translation file is considered a match if its filename *starts with*
-    the exact ``original_stem`` — the original file's name with its
-    extension stripped. This lets a single original document match several
-    translations, e.g. one per target language and/or strategy::
+    A translation file is considered a match only if its filename's source
+    portion — everything before the *last* ``_target-`` marker — is exactly
+    ``original_stem``. Matching via ``startswith(f"{original_stem}_target-")``
+    would also match translations of an unrelated original whose own stem
+    happens to contain ``_target-``: e.g. ``original_stem = "invoice"`` would
+    incorrectly match ``invoice_target-fr_copy_target-it_single_....md``,
+    which was actually generated from a *different* source file named
+    ``invoice_target-fr_copy.pdf``. This lets a single original document
+    match several translations, e.g. one per target language and/or
+    strategy::
 
         original_stem = "certificat_travail_01_fr"
         matches:
-            certificat_travail_01_fr_it_dual_20260708_113921.md
-            certificat_travail_01_fr_de_dual_20260708_113921.md
+            certificat_travail_01_fr_target-it_dual_20260708_113921.md
+            certificat_travail_01_fr_target-de_dual_20260708_113921.md
 
     Results are sorted by name for deterministic run order.
     """
     matches = [
         p for p in translated_dir.glob(f"*{MD_SUFFIX}")
-        if p.is_file() and p.name.startswith(f"{original_stem}_target-")
+        if p.is_file()
+        and "_target-" in p.stem
+        and p.stem.rsplit("_target-", 1)[0] == original_stem
     ]
     return sorted(matches)
 
@@ -662,10 +670,11 @@ async def evaluate_pair(
     ):
         logger.info("Evaluating page %d / %d …", page_num, len(original_pages))
 
-        if not trans_text:
-            logger.error("Page %d: no text in translated Markdown; evaluation failed.", page_num)
-            failed_pages.append(page_num)
-            continue
+        # An empty translated page is sent to the judge too, rather than
+        # being auto-failed here: an intentionally blank original page can
+        # correctly have an empty translation, and only the judge (looking
+        # at the actual page image) can distinguish that valid case from a
+        # translation that wrongly omitted real source content.
 
         # Prefer the source document's own word count as the MQM denominator:
         # it is identical for single- and dual-strategy runs, whereas the
@@ -757,12 +766,31 @@ async def run_single(args: argparse.Namespace) -> int:
     """Single-file mode: evaluate exactly one (original, translated) pair.
 
     ``args.original`` is a single ``.pdf``/``.png`` file. ``args.translated``
-    may be a single ``.md`` file, or a directory whose newest ``.md`` file is
-    used. This preserves the original 1-to-1 CLI behaviour.
+    may be a single ``.md`` file, or a directory — in which case candidates
+    are first restricted to Markdown files matching ``original``'s stem
+    (see ``find_matching_translations``) before the newest one is chosen.
+    Picking the newest file in the directory without that restriction could
+    select a translation belonging to a completely different original
+    (e.g. a newer ``other_target-it_single_....md`` instead of the actual
+    ``invoice`` translation), silently scoring an incorrect comparison
+    whenever the two happen to have the same page count.
     """
     original = resolve_original_file(args.original, label="original")
-    translated_md = resolve_translated_md(args.translated)
-    if original is None or translated_md is None:
+    if original is None:
+        return 2
+
+    translated_path = args.translated
+    if translated_path.is_dir():
+        matches = find_matching_translations(original.stem, translated_path)
+        if not matches:
+            logger.error(
+                "No matching translation found for %s in %s", original, translated_path
+            )
+            return 2
+        translated_path = max(matches, key=lambda p: p.stat().st_mtime)
+
+    translated_md = resolve_translated_md(translated_path)
+    if translated_md is None:
         return 2
 
     try:
