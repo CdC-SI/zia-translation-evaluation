@@ -109,8 +109,10 @@ LLM_JUDGE_PRESENCE_PENALTY = float(os.getenv("LLM_JUDGE_PRESENCE_PENALTY", "0"))
 DATE_FORMAT = "%Y%m%d_%H%M%S"
 PDF_SUFFIX = ".pdf"
 PNG_SUFFIX = ".png"
-# Original documents may be a native PDF or a scanned/rasterised PNG.
-ORIGINAL_SUFFIXES = (PDF_SUFFIX, PNG_SUFFIX)
+JPG_SUFFIX = ".jpg"
+JPEG_SUFFIX = ".jpeg"
+# Original documents may be a native PDF or a scanned/rasterised PNG/JPEG.
+ORIGINAL_SUFFIXES = (PDF_SUFFIX, PNG_SUFFIX, JPG_SUFFIX, JPEG_SUFFIX)
 MD_SUFFIX = ".md"
 # Divider the translation pipeline inserts between pages in Markdown output.
 MD_PAGE_BREAK = '<div style="page-break-after: always;"></div>'
@@ -225,7 +227,7 @@ def find_matching_translations(original_stem: str, translated_dir: Path) -> list
     """
     matches = [
         p for p in translated_dir.glob(f"*{MD_SUFFIX}")
-        if p.is_file() and p.name.startswith(original_stem)
+        if p.is_file() and p.name.startswith(f"{original_stem}_target-")
     ]
     return sorted(matches)
 
@@ -261,13 +263,17 @@ def split_markdown_pages(
 
     Pages are delimited by ``<div style="page-break-after: always;"></div>``.
     If the file contains no such divider (single-page document), the entire
-    content is returned as page 1. Each chunk is individually truncated to
-    ``max_chars`` (0 disables truncation).
+    content is returned as page 1.
 
-    The word count is computed with ``count_translation_words`` on the full,
-    untruncated page text *before* the ``max_chars`` truncation is applied,
-    so the reported ``translation_word_count`` always reflects the complete
-    translated page, not the (possibly truncated) text sent to the judge.
+    The word count is computed with ``count_translation_words`` on the full
+    page text.
+
+    Raises:
+        ValueError: if ``max_chars`` is positive and a page's text exceeds it.
+            Silently truncating would send the judge a partial page while
+            still scoring it against the full word count, producing a
+            misleadingly favorable (or simply wrong) MQM score — so an
+            oversized page is refused outright instead.
 
     Returns a list of ``(page_num, text, translation_word_count)`` tuples
     (1-based).
@@ -279,36 +285,47 @@ def split_markdown_pages(
         text = chunk.strip()
         word_count = count_translation_words(text)
         if max_chars > 0 and len(text) > max_chars:
-            logger.warning(
-                "Truncating markdown page %d of %s from %d to %d characters",
-                index, path.name, len(text), max_chars,
+            raise ValueError(
+                f"Markdown page {index} of {path.name} has {len(text)} characters, "
+                f"exceeding max_chars={max_chars}; refusing to score truncated text"
             )
-            text = text[:max_chars]
         pages.append((index, text, word_count))
     return pages
 
 
-def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str]]:
+def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, int]]:
     """Render every page of ``path`` to a PNG and return base64-encoded strings.
 
     Accepts either a PDF (rendered page by page) or a PNG (opened by PyMuPDF
     as a single-page pseudo-document, so no special-casing is needed here).
     Each page is rasterised in-memory at ``dpi`` resolution using PyMuPDF —
-    no temporary files are written. Returns a list of ``(page_num, b64_png)``
-    tuples (1-based). 200 DPI is the recommended sweet spot for VLM OCR quality.
+    no temporary files are written. 200 DPI is the recommended sweet spot for
+    VLM OCR quality.
+
+    Each entry also includes ``source_word_count``: the word count of the
+    page's own extractable text layer (0 for scanned/image-only pages with
+    no text layer, e.g. PNG/JPEG originals). This is used as a strategy-
+    independent denominator for the MQM score — unlike the translated
+    Markdown's word count, it does not depend on whether the translation
+    pipeline embeds an extra copy of the source text (as the "dual"
+    strategy does), so single- and dual-strategy scores remain comparable.
+
+    Returns a list of ``(page_num, b64_png, source_word_count)`` tuples
+    (1-based).
     """
-    pages: list[tuple[int, str]] = []
+    pages: list[tuple[int, str, int]] = []
     with fitz.open(path) as doc:
         for index, page in enumerate(doc, start=1):
             matrix = fitz.Matrix(dpi / 72, dpi / 72)
             pixmap = page.get_pixmap(matrix=matrix)
             png_bytes = pixmap.tobytes("png")
             b64 = base64.b64encode(png_bytes).decode("ascii")
+            source_word_count = count_translation_words(page.get_text())
             logger.debug(
-                "Rendered page %d of %s at %d DPI (%d bytes PNG)",
-                index, path.name, dpi, len(png_bytes),
+                "Rendered page %d of %s at %d DPI (%d bytes PNG, %d source word(s))",
+                index, path.name, dpi, len(png_bytes), source_word_count,
             )
-            pages.append((index, b64))
+            pages.append((index, b64, source_word_count))
     return pages
 
 
@@ -547,7 +564,7 @@ def write_raw_failure(
 async def evaluate_pair(
     *,
     original: Path,
-    original_pages: list[tuple[int, str]],
+    original_pages: list[tuple[int, str, int]],
     translated_md: Path,
     system_prompt: str,
     run_date: str,
@@ -597,14 +614,31 @@ async def evaluate_pair(
     failed_pages: list[int] = []
     prompt_hash = compute_prompt_hash(system_prompt)
 
-    for (page_num, orig_b64), (_, trans_text, word_count) in zip(
+    for (page_num, orig_b64, source_word_count), (_, trans_text, trans_word_count) in zip(
         original_pages, translated_pages
     ):
         logger.info("Evaluating page %d / %d …", page_num, len(original_pages))
 
         if not trans_text:
-            logger.warning("Page %d: no text in translated Markdown, skipping.", page_num)
+            logger.error("Page %d: no text in translated Markdown; evaluation failed.", page_num)
+            failed_pages.append(page_num)
             continue
+
+        # Prefer the source document's own word count as the MQM denominator:
+        # it is identical for single- and dual-strategy runs, whereas the
+        # translated Markdown's word count roughly doubles for "dual" output
+        # (which embeds a copy of the source text alongside the translation).
+        # Fall back to the translated word count only when the original has
+        # no extractable text layer (e.g. a scanned PNG/JPEG original).
+        if source_word_count > 0:
+            word_count = source_word_count
+        else:
+            logger.debug(
+                "Page %d: no extractable source text layer; falling back to "
+                "translated word count (%d) as the MQM denominator.",
+                page_num, trans_word_count,
+            )
+            word_count = trans_word_count
 
         report = None
         raw = ""
@@ -888,7 +922,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--max-chars",
         type=int,
         default=LLM_JUDGE_MAX_CHAR,
-        help="Truncate each markdown page to this many characters (0 disables).",
+        help="Reject (instead of truncating) any markdown page exceeding this many characters (0 disables).",
     )
     parser.add_argument(
         "--render-dpi",

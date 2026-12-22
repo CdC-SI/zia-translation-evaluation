@@ -181,8 +181,12 @@ class Metadata(LLMMetadata):
     """
     translation_word_count: int = Field(
         description=(
-            "Word count of the translated Markdown page text, computed "
-            "deterministically by the pipeline (not by the LLM judge)."
+            "Word count used as the MQM score denominator, computed "
+            "deterministically by the pipeline (not by the LLM judge). "
+            "Based on the source document's own text layer when available "
+            "(strategy-independent); falls back to the translated Markdown "
+            "page's word count for scanned/image-only originals with no "
+            "extractable text layer."
         )
     )
     judge_model: str = Field(description="Name of the LLM judge model used for this evaluation.")

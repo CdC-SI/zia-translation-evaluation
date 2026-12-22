@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import unicodedata
+
 from src.pipeline.word_count import count_translation_words
 
 
@@ -82,3 +84,28 @@ def test_mixed_markdown_and_html_and_unicode():
     )
     # Başlık, Čovjek, je, kupio, state-of-the-art, uređaj, u, Zürichu
     assert count_translation_words(text) == 8
+
+
+def test_nfc_and_nfd_forms_count_equally():
+    nfc = "créée à Genève"
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfc != nfd  # sanity check: inputs are actually different byte sequences
+    assert count_translation_words(nfc) == count_translation_words(nfd) == 3
+
+
+def test_markdown_inline_link_counts_only_label():
+    assert count_translation_words("[Genève](https://example.com/a)") == 1
+    assert count_translation_words("See [the report](https://example.com) for details.") == 5
+
+
+def test_markdown_image_counts_only_alt_text():
+    assert count_translation_words('![Genève](https://example.com/a.png "title")') == 1
+
+
+def test_markdown_reference_style_link_counts_only_label():
+    assert count_translation_words("[Genève][1]") == 1
+    assert count_translation_words("See [the report][ref] for details.") == 5
+
+
+def test_markdown_reference_definition_not_counted():
+    assert count_translation_words('[1]: https://example.com/a "title"') == 0

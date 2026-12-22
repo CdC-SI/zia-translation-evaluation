@@ -45,6 +45,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
+import bleach
 import markdown as md
 from dotenv import load_dotenv
 
@@ -687,12 +688,57 @@ _HTML_TEMPLATE = """\
 """
 
 
+# Allowlist for sanitizing the Markdown-converted HTML body. Document
+# excerpts and model justifications embedded in the report tables originate
+# from untrusted sources (the original document's content, the LLM judge's
+# output) and only have pipes/newlines escaped by `_escape_cell()` — raw HTML
+# in those fields would otherwise pass through `markdown.markdown()`
+# unescaped. Only the tags/attributes needed for the report's own formatting
+# (tables, headings, emphasis, code blocks, <details>/<summary>) are allowed;
+# everything else (scripts, event handlers, iframes, forms, etc.) is stripped.
+_ALLOWED_TAGS = [
+    "p", "br", "hr",
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "strong", "b", "em", "i", "u", "s", "del",
+    "ul", "ol", "li",
+    "table", "thead", "tbody", "tr", "th", "td",
+    "code", "pre", "blockquote",
+    "details", "summary",
+    "a",
+]
+_ALLOWED_ATTRIBUTES = {
+    "a": ["href", "title"],
+    "th": ["align"],
+    "td": ["align"],
+}
+# Only allow http(s)/mailto links — blocks `javascript:`/`data:` URL schemes.
+_ALLOWED_PROTOCOLS = ["http", "https", "mailto"]
+
+
+def _sanitize_html(html_fragment: str) -> str:
+    """Strip any tag/attribute/URL scheme not on the report's allowlist.
+
+    Removes ``<script>`` tags, inline event handlers (``onclick``, etc.) and
+    unsafe URL schemes (``javascript:``) from HTML that may contain untrusted
+    document excerpts or LLM judge output, while preserving the formatting
+    markdown-conversion produces (tables, headings, code blocks, etc.).
+    """
+    return bleach.clean(
+        html_fragment,
+        tags=_ALLOWED_TAGS,
+        attributes=_ALLOWED_ATTRIBUTES,
+        protocols=_ALLOWED_PROTOCOLS,
+        strip=True,
+    )
+
+
 def markdown_to_html(markdown_text: str, title: str = "Report") -> str:
     """Convert a Markdown string into a fully self-contained HTML document."""
     body = md.markdown(
         markdown_text,
         extensions=["tables", "fenced_code", "sane_lists"],
     )
+    body = _sanitize_html(body)
     return _HTML_TEMPLATE.format(title=title, body=body)
 
 
@@ -863,6 +909,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         logger.error(
             "No valid reports were loaded from the given input(s): %s. "
             "Check that the path(s) exist and contain valid JSON.",
+            reports_input,
+        )
+        return 1
+
+    entries = build_report_entries(evaluations)
+    if not entries:
+        logger.error(
+            "No valid MQM page data found in any of the given input(s): %s. "
+            "Every report was rejected during validation.",
             reports_input,
         )
         return 1

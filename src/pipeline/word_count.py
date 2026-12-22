@@ -16,6 +16,7 @@ ASCII-only ``[A-Za-z]`` pattern.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # --- Cleanup patterns --------------------------------------------------------
 
@@ -27,6 +28,18 @@ _PAGE_BREAK_RE = re.compile(
 
 # Any remaining HTML tags (defensive: strip generically, not just page breaks).
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+# Markdown inline links (``[label](url "title")``) and images
+# (``![alt](url "title")``): keep only the visible label/alt text and drop
+# the URL destination (and optional title), so e.g. a link's target URL is
+# never counted as part of the translated content's word count.
+_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+
+# Markdown reference-style links (``[label][ref]``) and link reference
+# definitions (``[ref]: url "title"``): keep only the label for the former;
+# drop reference definitions entirely since they carry no visible content.
+_MD_REF_LINK_RE = re.compile(r"\[([^\]]*)\]\[[^\]]*\]")
+_MD_REF_DEF_RE = re.compile(r'(?m)^\s*\[[^\]]+\]:\s*\S+(?:\s+["\'(].*?["\')])?\s*$')
 
 # Markdown formatting markers: headings/emphasis (#, *, _, ~) and code fences
 # / inline code (`). These are stripped as standalone punctuation but must
@@ -46,12 +59,23 @@ _WORD_RE = re.compile(r"\w+(?:[-'’]\w+)*", re.UNICODE)
 
 
 def count_translation_words(text: str) -> int:
-    """Return a deterministic count of words in translated Markdown ``text``.
+    r"""Return a deterministic count of words in translated Markdown ``text``.
 
     Steps:
-        1. Strip the HTML page-break divider(s) and any other HTML tags.
-        2. Strip Markdown formatting markers (``# * _ ~ ` ``).
-        3. Count runs of Unicode word characters, treating a single internal
+        1. Normalize to NFC (Unicode Normalization Form C). Python's `\w`
+           matches a base letter and a following combining mark as two
+           separate word characters, so canonically equivalent NFD text
+           (e.g. decomposed "e" + combining acute accent) would otherwise
+           be split into more "words" than its precomposed NFC form of the
+           exact same text.
+        2. Replace Markdown links/images with just their visible label/alt
+           text, dropping the URL destination (and reference-style link
+           definitions entirely) — so e.g. ``[Genève](https://example.com/a)``
+           contributes its one-word label instead of five words including
+           the URL.
+        3. Strip the HTML page-break divider(s) and any other HTML tags.
+        4. Strip Markdown formatting markers (``# * _ ~ ` ``).
+        5. Count runs of Unicode word characters, treating a single internal
            apostrophe or hyphen as part of the same word (so ``l'entreprise``
            and ``state-of-the-art`` each count as one word).
 
@@ -69,7 +93,11 @@ def count_translation_words(text: str) -> int:
     if not text:
         return 0
 
-    cleaned = _PAGE_BREAK_RE.sub(" ", text)
+    cleaned = unicodedata.normalize("NFC", text)
+    cleaned = _MD_REF_DEF_RE.sub(" ", cleaned)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _MD_REF_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _PAGE_BREAK_RE.sub(" ", cleaned)
     cleaned = _HTML_TAG_RE.sub(" ", cleaned)
     cleaned = _MD_MARKERS_RE.sub(" ", cleaned)
 

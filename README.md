@@ -62,7 +62,7 @@ uv run src/pipeline/run_pipeline.py --input <file-or-folder> --target-language <
 ### Translate documents
 
 ```bash
-uv run src/pipeline/translation.py --input <file-or-folder> --target-language <lang> --strategy <single|dual>
+uv run src/pipeline/translation.py --input <file-or-folder> --target-language <lang> --strategy <single|dual> --output <folder>
 ```
 
 ### Evaluate translations

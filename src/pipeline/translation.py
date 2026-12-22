@@ -289,7 +289,8 @@ def poll_job_status(
 def download_translated_file(
     job_id: str, 
     dest_file_path: str, 
-    base_url: str) -> None:
+    base_url: str,
+    request_timeout: float) -> None:
     """
     Downloads a translated file from the translation API and saves it locally.
     
@@ -302,7 +303,7 @@ def download_translated_file(
     
     try:
         # stream=True is ideal for files to avoid loading the whole thing into memory
-        response = requests.get(download_url, headers=headers, stream=True)
+        response = requests.get(download_url, headers=headers, stream=True, timeout=request_timeout)
         
         # Handle specific API states based on status codes
         if response.status_code == 404:
@@ -328,6 +329,7 @@ def download_translated_file(
 
     except requests.exceptions.RequestException as e:
         logger.error(f"Network or connection error occurred while fetching job {job_id}: {e}")
+        raise
 
 
 def translate_one(
@@ -434,7 +436,12 @@ def translate_one(
     dest_file_path = output / build_output_name(source, target_language, strategy, run_date, output_suffix)
 
     try:
-        download_translated_file(job_id=job_id, dest_file_path=dest_file_path, base_url=url)
+        download_translated_file(
+            job_id=job_id,
+            dest_file_path=dest_file_path,
+            base_url=url,
+            request_timeout=request_timeout,
+        )
     except Exception as e:
         return TranslationResult(source, None, False, f"could not downlopad translation jon {job_id}: {e}")
     return TranslationResult(source, dest_file_path, True, f"Successfully translated {source.name}")
@@ -546,6 +553,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--output",
         dest="output",
         type=Path,
+        required=True,
         help="Folder where renamed translated files are collected.",
     )
     parser.add_argument(

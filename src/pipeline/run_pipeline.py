@@ -133,7 +133,28 @@ async def run_evaluation_step(
         *extra_argv,
     ]
     evaluation_args = evaluation.parse_args(argv)
-    rc = await evaluation.run(evaluation_args)
+
+    # A single-file --input translated into multiple languages/strategies
+    # produces every combination as separate Markdown files in
+    # translations_dir. evaluation.run() dispatches a single original file
+    # to single-file mode, whose directory resolver picks only the newest
+    # matching Markdown file — silently evaluating just one combination.
+    # Iterate over every match explicitly instead of relying on that
+    # newest-file fallback.
+    if evaluation_args.original.is_file() and evaluation_args.translated.is_dir():
+        matches = evaluation.find_matching_translations(
+            evaluation_args.original.stem, evaluation_args.translated
+        )
+        if not matches:
+            logger.error("No matching translations found for %s", evaluation_args.original)
+            return 2
+        rc = 0
+        for translated_md in matches:
+            evaluation_args.translated = translated_md
+            rc = max(rc, await evaluation.run(evaluation_args))
+    else:
+        rc = await evaluation.run(evaluation_args)
+
     if rc != 0:
         logger.error("Evaluation step finished with errors (exit code %d)", rc)
     else:
@@ -156,6 +177,15 @@ def run_report_step(
     if not evaluations:
         logger.error(
             "No evaluation reports found in %s; skipping report generation.",
+            evaluations_dir,
+        )
+        return None
+
+    entries = report.build_report_entries(evaluations)
+    if not entries:
+        logger.error(
+            "No valid MQM page data found in any evaluation report under %s; "
+            "skipping report generation.",
             evaluations_dir,
         )
         return None
@@ -252,8 +282,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--output-format",
         dest="output_format",
         default="md",
-        choices=["md", "pdf"],
-        help="Output format requested from the translation endpoint.",
+        choices=["md"],
+        help="Output format requested from the translation endpoint. Restricted "
+        "to 'md' because the evaluation step only discovers and reads "
+        "Markdown translations; use translation.py directly for PDF output.",
     )
     parser.add_argument(
         "--translation-arg",

@@ -3,8 +3,9 @@ name = "zia-translation-evaluation"
 version = "0.1.0"
 description = "Evaluation pipeline that sends PDFs to the Zia translation endpoint and collects the translated results."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
+    "bleach>=6.4.0",
     "httpx>=0.27.0",
     "markdown>=3.9",
     "matplotlib>=3.9.4",
