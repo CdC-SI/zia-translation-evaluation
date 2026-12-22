@@ -539,19 +539,22 @@ def validate_error_evidence(
     logged) rather than silently contributing a penalty computed from
     invented evidence.
 
-    ``OMISSION`` errors (and any error with an empty ``target_substring``,
-    which the schema explicitly allows only for ``OMISSION``) are exempt:
-    an empty target side is the expected, legitimate shape of that error
-    type, not a quote to verify.
+    ``OMISSION`` errors with an empty ``target_substring`` are exempt: an
+    empty target side is the expected, legitimate shape of that error type,
+    not a quote to verify. Every other error must carry a nonempty
+    ``target_substring`` that is actually found in the translated text; a
+    non-``OMISSION`` error with empty evidence, or any error whose quote
+    cannot be located, is dropped (and logged) rather than silently
+    contributing a penalty computed from invented or missing evidence.
     """
     for segment in report.segments:
         kept: list = []
         for error in segment.errors:
             target_substring = error.location.target_substring
-            if error.type == ErrorType.OMISSION or not target_substring:
+            if error.type == ErrorType.OMISSION and not target_substring:
                 kept.append(error)
                 continue
-            if target_substring in translated_text:
+            if target_substring and target_substring in translated_text:
                 kept.append(error)
             else:
                 logger.warning(

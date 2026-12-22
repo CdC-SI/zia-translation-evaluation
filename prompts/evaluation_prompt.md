@@ -54,6 +54,26 @@ Notes:
   `TRANSLATED_DOCUMENT` for a source page that itself has no translatable
   text (e.g. a photo with no caption or only decorative content) is correct
   and must receive zero errors.
+- Conversely, if `ORIGINAL_DOCUMENT` contains no translatable text (e.g. a
+  photo with no caption, or only decorative content) but `TRANSLATED_DOCUMENT`
+  is non-empty (excluding the expected dual-language source copy, which will
+  also be empty/absent in this case), the entire translated content has no
+  basis in the source. Report this as a single `COM`/`HALLUCINATION` error at
+  the page level (`segment_id: "document"`) with severity `CRITICAL`, quoting
+  a representative excerpt of the fabricated text in `target_substring` and
+  leaving `source_substring` empty. Do NOT instead enumerate individual
+  grammar/terminology errors within the fabricated text — the content itself
+  being invented is the primary error, not its fluency.
+- This `HALLUCINATION` rule applies equally to a `TRANSLATED_DOCUMENT` that
+  merely *states*, in prose, that no text was found (e.g. "No text could be
+  extracted from this image" / "There is no text to extract from this
+  image"), not only to one that describes the image's visual content. Such a
+  sentence is itself non-empty fabricated content with no basis in
+  `ORIGINAL_DOCUMENT` — it is NOT equivalent to leaving `TRANSLATED_DOCUMENT`
+  empty, and must NOT be treated as zero-error just because it reports the
+  absence of text rather than inventing a description. Flag it the same way:
+  one `COM`/`HALLUCINATION`/`CRITICAL` error at `segment_id: "document"`.
+
 
 ---
 

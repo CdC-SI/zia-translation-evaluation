@@ -401,12 +401,16 @@ def parse_sse_stream(lines: Iterable[Optional[str]]) -> Iterator[Tuple[str, dict
     """Parse a raw SSE line stream into ``(event, payload)`` pairs.
 
     Expects lines as produced by ``requests.Response.iter_lines(decode_unicode=True)``:
-    an ``event:`` line, a ``data:`` line, then a blank line terminating the
-    message. Comment lines (starting with ``:``) are ignored. A message whose
-    ``data:`` line is not valid JSON is logged and skipped rather than raising,
-    so a single malformed message cannot abort an otherwise healthy stream.
-    Yields every event type verbatim (``token``, ``page``, ``complete``,
-    ``error``, ...); callers decide which to act on.
+    an ``event:`` line, one or more ``data:`` lines, then a blank line
+    terminating the message. Comment lines (starting with ``:``) are ignored.
+    Per the SSE spec, multiple ``data:`` lines within the same message are
+    accumulated and joined with ``\\n`` before being treated as the message
+    payload (a single ``data_line`` would otherwise keep only the last line,
+    breaking valid multiline JSON). A message whose accumulated ``data:``
+    lines are not valid JSON is logged and skipped rather than raising, so a
+    single malformed message cannot abort an otherwise healthy stream. Yields
+    every event type verbatim (``token``, ``page``, ``complete``, ``error``,
+    ...); callers decide which to act on.
     """
     event: Optional[str] = None
     data_line: Optional[str] = None
@@ -418,7 +422,10 @@ def parse_sse_stream(lines: Iterable[Optional[str]]) -> Iterator[Tuple[str, dict
         if raw_line.startswith("event:"):
             event = raw_line[len("event:"):].strip()
         elif raw_line.startswith("data:"):
-            data_line = raw_line[len("data:"):].strip()
+            value = raw_line[len("data:"):]
+            if value.startswith(" "):
+                value = value[1:]
+            data_line = value if data_line is None else f"{data_line}\n{value}"
         elif raw_line == "":
             # Blank line terminates one SSE message.
             if event and data_line:
@@ -439,13 +446,24 @@ def collect_text_translation(response: requests.Response) -> Tuple[Dict[int, str
     Only ``page`` events are used to build the per-page text (``token`` events
     are incremental chunks meant for live display and are intentionally
     ignored here). Raises ``TranslationStreamError`` if the server emits an
-    ``error`` event, or if the stream ends without ever sending a ``complete``
-    event. Any page number in ``1..total_pages`` that never received a
-    ``page`` event is filled in as ``""`` (with a warning) so downstream page
-    numbering stays contiguous.
+    ``error`` event, if the stream ends without ever sending a ``complete``
+    event, or if any page number in ``1..total_pages`` never received a
+    ``page`` event (including one dropped because its SSE payload was
+    malformed) -- such a gap is client-side data loss, not an empty page, and
+    must not be silently scored by evaluation as a translation omission. A
+    page whose ``page`` event explicitly carries ``text: ""`` is still
+    accepted as a legitimately empty page.
     """
     pages_text: Dict[int, str] = {}
     total_pages: Optional[int] = None
+
+    # `requests` derives the decoding charset for `iter_lines(decode_unicode=True)`
+    # from the Content-Type header, falling back to ISO-8859-1 for `text/*`
+    # responses that don't specify one (RFC 2616 default) -- which
+    # `text/event-stream` typically doesn't. The server actually sends UTF-8
+    # JSON, so without this override every non-ASCII character comes out
+    # mojibake'd (e.g. "é" -> "Ã©").
+    response.encoding = "utf-8"
 
     for event, payload in parse_sse_stream(response.iter_lines(decode_unicode=True)):
         if event == "page":
@@ -461,8 +479,9 @@ def collect_text_translation(response: requests.Response) -> Tuple[Dict[int, str
 
     for page_number in range(1, total_pages + 1):
         if page_number not in pages_text:
-            logger.warning("No 'page' event received for page %d; treating as empty", page_number)
-            pages_text[page_number] = ""
+            raise TranslationStreamError(
+                f"stream completed without a 'page' event for page {page_number}"
+            )
 
     return pages_text, total_pages
 
@@ -503,7 +522,7 @@ def _translate_one_text(
                 files={"file": (source.name, handle, content_type)},
                 data={"targetLanguage": target_language, "strategy": strategy},
                 stream=True,
-                timeout=(request_timeout, None),
+                timeout=request_timeout,
             )
             if response.status_code >= 400:
                 snippet = response.text[:200].replace("\n", " ")

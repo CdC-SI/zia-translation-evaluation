@@ -48,6 +48,27 @@ class _FakeResponse:
         return iter(self._lines)
 
 
+class _FakeByteResponse:
+    """Stand-in for ``requests.Response`` that decodes its raw bytes using
+    whatever ``self.encoding`` is set to at call time, matching real
+    ``requests`` behavior where ``iter_lines(decode_unicode=True)`` decodes
+    using ``response.encoding``. Used to prove ``collect_text_translation``
+    forces UTF-8 decoding regardless of the charset `requests` would
+    otherwise guess (ISO-8859-1 for `text/*` content types with no explicit
+    `charset=`)."""
+
+    def __init__(self, raw_lines: list[str], status_code: int = 200, text: str = ""):
+        self._raw_lines = [line.encode("utf-8") for line in raw_lines]
+        self.status_code = status_code
+        self.text = text
+        self.encoding = "ISO-8859-1"  # requests' default fallback for text/* with no charset.
+
+    def iter_lines(self, decode_unicode: bool = True):
+        encoding = self.encoding if decode_unicode else None
+        for raw in self._raw_lines:
+            yield raw.decode(encoding) if encoding else raw
+
+
 # --- parse_sse_stream ---------------------------------------------------------
 
 def test_parse_sse_stream_yields_all_event_types():
@@ -125,6 +146,21 @@ def test_mixed_page_document_blank_and_real_page_sequential_numbers():
     assert total_pages == 2
     assert pages_text[1] == ""
     assert pages_text[2] == "Bonjour le monde"
+
+
+def test_collect_text_translation_forces_utf8_decoding():
+    # Regression test: `requests` would otherwise decode this UTF-8 stream as
+    # ISO-8859-1 (its default for `text/*` responses with no `charset=`),
+    # producing mojibake like "Ã©" instead of "é".
+    events = [
+        ("page", {"pageNumber": 1, "text": "Café, représentant âgée, œil"}),
+        ("complete", {"totalPages": 1}),
+    ]
+    response = _FakeByteResponse(_sse_lines(events))
+    pages_text, total_pages = collect_text_translation(response)
+    assert total_pages == 1
+    assert pages_text[1] == "Café, représentant âgée, œil"
+    assert response.encoding == "utf-8"
 
 
 def test_error_event_raises_translation_stream_error():
