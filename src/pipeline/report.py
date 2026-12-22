@@ -155,7 +155,7 @@ class ReportEntry:
     name: str
     strategy: str
     pages_evaluated: int
-    total_words: int
+    total_words: Optional[int]
     total_penalty: int
     minor_count: int
     major_count: int
@@ -173,17 +173,27 @@ class ReportEntry:
 # MQM SCORE RECALCULATION  (mirrors report.py's arithmetic philosophy)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def compute_document_mqm_score(total_penalty: int, total_words: int) -> dict[str, Any]:
+def compute_document_mqm_score(
+    total_penalty: int, total_words: Optional[int]
+) -> dict[str, Any]:
     """Aggregate a document's total penalty/words into a normalized MQM score.
 
     Implements the WMT standard formula (identical to ``report.py``):
 
         Final MQM Score = max(0, 100 − (ΣPenalty / ΣWords × 1000))
 
-    A missing or zero word count has no denominator to normalize against —
-    treating the raw penalty count as if it were already "per 1,000 words"
-    (the prior behaviour) silently understates the severity of any errors
-    found (e.g. a single CRITICAL error on a zero-word report would yield a
+    ``total_words=None`` means the word count is missing or invalid for at
+    least one page — distinct from an explicit, valid ``0``. Missing
+    measurement data never establishes that the document was blank, so it
+    is always reported as unscorable, regardless of ``total_penalty``: a
+    document with real (but unmeasured) content and zero recorded penalty
+    must not be rewarded with a fabricated 100/PASS just because its word
+    count could not be determined.
+
+    A zero word count has no denominator to normalize against — treating
+    the raw penalty count as if it were already "per 1,000 words" (the
+    prior behaviour) silently understates the severity of any errors found
+    (e.g. a single CRITICAL error on a zero-word report would yield a
     passing 75/PASS despite there being no evidence to justify that score).
     Such reports are marked unscorable instead of being assigned a numeric
     score and quality gate — *unless* there is also no penalty at all (e.g.
@@ -192,6 +202,12 @@ def compute_document_mqm_score(total_penalty: int, total_words: int) -> dict[str
     legitimate trivial case, not a sign of a missing/broken word count, so
     it is reported as a clean 100/PASS rather than unscorable.
     """
+    if total_words is None:
+        return {
+            "final_score": None,
+            "quality_gate": "UNSCORABLE",
+            "normalized_penalty": None,
+        }
     if total_words <= 0:
         if total_penalty <= 0:
             return {
@@ -216,12 +232,16 @@ def compute_document_mqm_score(total_penalty: int, total_words: int) -> dict[str
     }
 
 
-def compute_sample_reliability(total_words: int) -> str:
+def compute_sample_reliability(total_words: Optional[int]) -> str:
     """Classify how reliable the MQM score is based on the sample size.
 
     A small word count means a handful of errors can swing the normalized
     score wildly, so the confidence in the score should be flagged.
+    ``None`` (missing/invalid word count) is reported as ``"N/A"`` rather
+    than being coerced into a numeric bucket.
     """
+    if total_words is None:
+        return "N/A"
     if total_words < 200:
         return "VERY_LOW"
     if total_words < 1000:
@@ -409,10 +429,19 @@ def _process_page(page: Any, source_name: str) -> Optional[dict[str, Any]]:
     )
 
     metadata = page.get("metadata") or {}
-    try:
-        word_count = int(metadata.get("translation_word_count") or 0)
-    except (TypeError, ValueError):
-        word_count = 0
+    # ``None`` means the count is missing or invalid, as distinct from an
+    # explicit, valid ``0`` (e.g. a correctly blank page). Silently
+    # collapsing both to ``0`` would let missing measurement data pass as
+    # proof the page was blank; callers must instead treat ``None`` as
+    # unscorable rather than scoring it as zero words.
+    raw_word_count = metadata.get("translation_word_count")
+    if raw_word_count is None:
+        word_count: Optional[int] = None
+    else:
+        try:
+            word_count = int(raw_word_count)
+        except (TypeError, ValueError):
+            word_count = None
 
     return {
         "word_count":      word_count,
@@ -466,7 +495,10 @@ def build_report_entries(loaded: "list[tuple[str, Any]]") -> "list[ReportEntry]"
             )
             continue
 
-        total_words = sum(p["word_count"] for p in processed_pages)
+        word_counts = [p["word_count"] for p in processed_pages]
+        total_words: Optional[int] = (
+            None if any(w is None for w in word_counts) else sum(word_counts)
+        )
         total_penalty = sum(p["total_penalty"] for p in processed_pages)
         minor = sum(p["minor_count"] for p in processed_pages)
         major = sum(p["major_count"] for p in processed_pages)
@@ -586,7 +618,7 @@ def render_global_summary_table(entries: "list[ReportEntry]") -> str:
             reliability,
             gate_display,
             entry.total_penalty,
-            entry.total_words,
+            "N/A" if entry.total_words is None else entry.total_words,
             entry.minor_count,
             entry.major_count,
             entry.critical_count,
@@ -603,7 +635,12 @@ def render_global_summary_table(entries: "list[ReportEntry]") -> str:
     mean_score_display = (
         f"{statistics.fmean(scorable_scores):.2f}" if scorable_scores else "N/A"
     )
-    total_words_all = sum(entry.total_words for entry in entries)
+    known_word_counts = [
+        entry.total_words for entry in entries if entry.total_words is not None
+    ]
+    total_words_all: Optional[int] = (
+        sum(known_word_counts) if known_word_counts else None
+    )
     rows.append([
         _bold("TOTAL / AVERAGE"),
         _bold("—"),
@@ -612,7 +649,7 @@ def render_global_summary_table(entries: "list[ReportEntry]") -> str:
         _bold(compute_sample_reliability(total_words_all)),
         _bold("—"),
         _bold(sum(entry.total_penalty for entry in entries)),
-        _bold(total_words_all),
+        _bold("N/A" if total_words_all is None else total_words_all),
         _bold(sum(entry.minor_count for entry in entries)),
         _bold(sum(entry.major_count for entry in entries)),
         _bold(sum(entry.critical_count for entry in entries)),
@@ -649,7 +686,7 @@ def render_report_section(entry: ReportEntry) -> str:
         f"**Quality Gate:** {'⚠️ UNSCORABLE' if entry.quality_gate == 'UNSCORABLE' else gate_display}  ",
         f"**Pages Evaluated:** {entry.pages_evaluated}  |  "
         f"**Total Penalty:** {entry.total_penalty}  |  "
-        f"**Total Words:** {entry.total_words}",
+        f"**Total Words:** {'N/A' if entry.total_words is None else entry.total_words}",
         "",
         "<details>",
         "<summary>MQM Score Calculation</summary>",
@@ -666,9 +703,12 @@ def render_report_section(entry: ReportEntry) -> str:
                 f"            = {entry.final_score:.2f}",
                 "```",
             ]
-            if entry.total_words > 0 and entry.final_score is not None
+            if entry.total_words is not None
+            and entry.total_words > 0
+            and entry.final_score is not None
             else [
-                "MQM score unavailable: nonzero penalties with no positive word count."
+                "MQM score unavailable: word count is missing/invalid, or "
+                "nonzero penalties were recorded with no positive word count."
                 if entry.final_score is None
                 else "No words and no penalties: score is 100 (PASS)."
             ]
