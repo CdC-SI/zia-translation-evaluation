@@ -81,7 +81,7 @@ from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from src.pipeline.schemas import LLMPageReport, ParsedPageReport
-from src.pipeline.word_count import count_translation_words
+from src.pipeline.word_count import count_plain_words, count_translation_words
 
 # Load environment variables from a `.env` file (if present) before defaults
 # are computed below.
@@ -136,7 +136,12 @@ def parse_target_language_from_filename(filename: str) -> str:
         ValueError: if the filename does not contain a ``_target-<lang>_``
             segment.
     """
-    match = TARGET_LANGUAGE_PATTERN.search(filename)
+    # The original filename stem may itself contain a "_target-<lang>_"
+    # segment (e.g. an already-translated file re-translated to another
+    # language), so searching from the start would match that stale marker
+    # instead of the one appended by this pipeline run. Search from the
+    # last "_target-" occurrence to always read the final (generated) marker.
+    match = TARGET_LANGUAGE_PATTERN.search(filename, max(0, filename.rfind("_target-")))
     if not match:
         raise ValueError(
             f"Could not parse target language from filename: {filename!r} "
@@ -293,6 +298,37 @@ def split_markdown_pages(
     return pages
 
 
+def _ocr_fallback_word_count(page: "fitz.Page", *, dpi: int) -> int:
+    """Return a Tesseract-OCR-based word count for a page with no native text
+    layer (e.g. a scanned PNG/JPEG original).
+
+    Used as a strategy-independent stand-in for ``source_word_count`` when
+    the original has no extractable text layer. Falling back to the
+    translated Markdown's word count instead would make the MQM denominator
+    depend on the translation strategy: "dual" output embeds an extra copy
+    of the source text alongside the translation, roughly doubling the word
+    count and halving the normalized penalty for identical errors compared
+    to "single" output. OCR-ing the rendered page image keeps the
+    denominator comparable across strategies, just like the native-text-
+    layer case.
+
+    Returns ``0`` if OCR is unavailable or fails for any reason, in which
+    case the caller falls back to the translated word count as before.
+    """
+    try:
+        ocr_textpage = page.get_textpage_ocr(dpi=dpi, full=True)
+        ocr_text = page.get_text(textpage=ocr_textpage)
+    except Exception as exc:  # pragma: no cover - depends on Tesseract availability
+        logger.warning(
+            "OCR word-count fallback unavailable for page %d (%s); the MQM "
+            "denominator will fall back to the translated Markdown's word "
+            "count, which is not strategy-independent for 'dual' output.",
+            page.number + 1, exc,
+        )
+        return 0
+    return count_plain_words(ocr_text)
+
+
 def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, int]]:
     """Render every page of ``path`` to a PNG and return base64-encoded strings.
 
@@ -303,12 +339,14 @@ def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, int]]
     VLM OCR quality.
 
     Each entry also includes ``source_word_count``: the word count of the
-    page's own extractable text layer (0 for scanned/image-only pages with
-    no text layer, e.g. PNG/JPEG originals). This is used as a strategy-
-    independent denominator for the MQM score — unlike the translated
-    Markdown's word count, it does not depend on whether the translation
-    pipeline embeds an extra copy of the source text (as the "dual"
-    strategy does), so single- and dual-strategy scores remain comparable.
+    page's own extractable text layer, falling back to a Tesseract OCR word
+    count of the rendered page image when there is no text layer at all
+    (e.g. scanned PNG/JPEG originals) — see ``_ocr_fallback_word_count``.
+    This is used as a strategy-independent denominator for the MQM score —
+    unlike the translated Markdown's word count, it does not depend on
+    whether the translation pipeline embeds an extra copy of the source
+    text (as the "dual" strategy does), so single- and dual-strategy scores
+    remain comparable even for scanned inputs.
 
     Returns a list of ``(page_num, b64_png, source_word_count)`` tuples
     (1-based).
@@ -320,7 +358,9 @@ def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, int]]
             pixmap = page.get_pixmap(matrix=matrix)
             png_bytes = pixmap.tobytes("png")
             b64 = base64.b64encode(png_bytes).decode("ascii")
-            source_word_count = count_translation_words(page.get_text())
+            source_word_count = count_plain_words(page.get_text())
+            if source_word_count == 0:
+                source_word_count = _ocr_fallback_word_count(page, dpi=dpi)
             logger.debug(
                 "Rendered page %d of %s at %d DPI (%d bytes PNG, %d source word(s))",
                 index, path.name, dpi, len(png_bytes), source_word_count,
@@ -404,8 +444,11 @@ def parse_and_validate_report(
         logger.debug("Model output contained only a thinking block and no JSON.")
         return None
 
-    # Strip optional ```json ... ``` fences
-    fenced = _JSON_FENCE.search(text)
+    # Strip optional ```json ... ``` fences — only when the fence encloses
+    # the *entire* response. Searching anywhere in the text would also match
+    # code fences embedded inside JSON string values (e.g. a segment's
+    # quoted Markdown translation), discarding the valid surrounding report.
+    fenced = _JSON_FENCE.fullmatch(text)
     if fenced:
         text = fenced.group(1).strip()
 
@@ -685,6 +728,13 @@ async def evaluate_pair(
         logger.error("No pages produced a valid JSON report for %s.", translated_md.name)
         return 1
 
+    if failed_pages:
+        logger.error(
+            "Incomplete evaluation for %s; withholding scoreable JSON (failed pages: %s).",
+            translated_md.name, ", ".join(str(p) for p in failed_pages),
+        )
+        return 1
+
     # --- Write the final aggregated report (flat list, one entry per page) ---
     out = args.result_dir / f"{translated_md.stem}_{run_date}.json"
     args.result_dir.mkdir(parents=True, exist_ok=True)
@@ -699,13 +749,6 @@ async def evaluate_pair(
     logger.info(
         "Wrote aggregated report (%d page(s)) -> %s", len(page_reports), out
     )
-
-    if failed_pages:
-        logger.warning(
-            "Pages with parse failures (raw files saved): %s",
-            ", ".join(str(p) for p in failed_pages),
-        )
-        return 1
 
     return 0
 

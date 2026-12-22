@@ -148,6 +148,22 @@ def discover_inputs(input_path: Path) -> List[Path]:
     return []
 
 
+def find_duplicate_stems(inputs: List[Path]) -> dict[str, List[Path]]:
+    """Return a mapping of ``stem -> paths`` for every stem shared by 2+ inputs.
+
+    Output filenames are built from ``source.stem`` alone (see
+    ``build_output_name``), so e.g. ``invoice.pdf`` and ``invoice.png``
+    would otherwise produce the exact same output filename: the later
+    download silently overwrites the first while both are reported
+    successful, and evaluation would match that one translation to both
+    originals. Empty if every input has a unique stem.
+    """
+    by_stem: dict[str, List[Path]] = {}
+    for path in inputs:
+        by_stem.setdefault(path.stem, []).append(path)
+    return {stem: paths for stem, paths in by_stem.items() if len(paths) > 1}
+
+
 def sanitize(value: str) -> str:
     """Make ``value`` safe to embed in a file name."""
     cleaned = "".join(
@@ -238,8 +254,19 @@ def poll_job_status(
     consecutive_not_found = 0
 
     while True:
+        now = time.monotonic()
+        remaining = deadline - now
+        if remaining <= 0:
+            return False, f"timeout (last status: {last_status})", last_payload
+
+        # Cap this request's timeout to the remaining overall budget so a
+        # single slow/hanging GET issued right at the deadline cannot add a
+        # full extra `request_timeout` (e.g. 300s) past `timeout`, and so a
+        # response that only arrives after the overall deadline isn't
+        # treated as success.
+        this_request_timeout = min(request_timeout, remaining)
         try:
-            response = session.get(status_url, timeout=request_timeout)
+            response = session.get(status_url, timeout=this_request_timeout)
         except requests.RequestException as exc:
             last_status = f"request error: {exc}"
         else:
@@ -319,12 +346,25 @@ def download_translated_file(
         response.raise_for_status()
         
         # --- 200 OK: Process the file download ---
-        # Stream chunks to disk
-        with open(dest_file_path, "wb") as file:
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:  # filter out keep-alive new chunks
-                    file.write(chunk)
-                    
+        # Stream chunks to a temporary, non-Markdown-suffixed path first so a
+        # dropped connection mid-stream can never leave a truncated file
+        # sitting at the final ``.md`` name — evaluation discovers
+        # translations by globbing for ``*.md`` files, so a partial file
+        # published under the real name would silently be picked up and
+        # evaluated as if it were a complete translation. Only rename it
+        # into place once the download has fully completed.
+        dest_path = Path(dest_file_path)
+        tmp_path = dest_path.with_name(dest_path.name + ".part")
+        try:
+            with tmp_path.open("wb") as file:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:  # filter out keep-alive new chunks
+                        file.write(chunk)
+            tmp_path.replace(dest_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
         logger.info(f"Successfully downloaded: {job_id} to {dest_file_path}")
 
     except requests.exceptions.RequestException as e:
@@ -455,6 +495,17 @@ def run(args: argparse.Namespace) -> int:
     inputs = discover_inputs(input_path)
     if not inputs:
         logger.error("No input files found at %s", input_path)
+        return 2
+
+    duplicate_stems = find_duplicate_stems(inputs)
+    if duplicate_stems:
+        for stem, paths in duplicate_stems.items():
+            logger.error(
+                "Duplicate input stem %r: %s all produce the same output "
+                "filename and would overwrite each other / be ambiguously "
+                "matched during evaluation. Rename one of them.",
+                stem, ", ".join(p.name for p in paths),
+            )
         return 2
 
     output.mkdir(parents=True, exist_ok=True)

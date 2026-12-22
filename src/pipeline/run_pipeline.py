@@ -13,12 +13,17 @@ Chains the three independent scripts in this package into a single command:
 The output directory structure is::
 
     <output>/
-        translations/   <- produced by translation.py (Markdown by default)
-        evaluations/     <- produced by evaluation.py (one JSON per translation)
-        reports/         <- produced by report.py (one aggregated Markdown file)
+        <run_date>/
+            translations/   <- produced by translation.py (Markdown by default)
+            evaluations/     <- produced by evaluation.py (one JSON per translation)
+            reports/         <- produced by report.py (one aggregated Markdown file)
 
-``--output`` must already exist (an error is raised otherwise); the three
-sub-folders above are created automatically if missing.
+``--output`` must already exist (an error is raised otherwise). Each run's
+three sub-folders above are created automatically (if missing) nested under
+a ``<run_date>`` folder, so intermediate artifacts from different
+invocations sharing the same ``--output`` never mix: evaluation only ever
+discovers translations produced by the current run, and the report only
+ever aggregates evaluations produced by the current run.
 
 Example
 -------
@@ -71,11 +76,21 @@ def ensure_output_dir(output: Path) -> None:
         raise NotADirectoryError(f"Output path is not a directory: {output}")
 
 
-def ensure_subdirs(output: Path) -> tuple[Path, Path, Path]:
-    """Create (if missing) and return the translations/evaluations/reports sub-folders."""
-    translations_dir = output / TRANSLATIONS_SUBDIR
-    evaluations_dir = output / EVALUATIONS_SUBDIR
-    reports_dir = output / REPORTS_SUBDIR
+def ensure_subdirs(output: Path, run_date: str) -> tuple[Path, Path, Path]:
+    """Create (if missing) and return this run's isolated
+    translations/evaluations/reports sub-folders.
+
+    Nested under a ``run_date``-named directory so each invocation's
+    intermediate artifacts are isolated from any prior run sharing the same
+    ``--output`` folder — otherwise evaluation would discover every
+    historical matching translation and reporting would load every existing
+    JSON, reevaluating old translations and inflating/skewing the averages
+    with artifacts from unrelated runs.
+    """
+    run_dir = output / run_date
+    translations_dir = run_dir / TRANSLATIONS_SUBDIR
+    evaluations_dir = run_dir / EVALUATIONS_SUBDIR
+    reports_dir = run_dir / REPORTS_SUBDIR
     for directory in (translations_dir, evaluations_dir, reports_dir):
         directory.mkdir(parents=True, exist_ok=True)
     return translations_dir, evaluations_dir, reports_dir
@@ -206,9 +221,8 @@ def run_report_step(
 
 async def run(args: argparse.Namespace) -> int:
     ensure_output_dir(args.output)
-    translations_dir, evaluations_dir, reports_dir = ensure_subdirs(args.output)
-
     run_date = datetime.now().strftime(DATE_FORMAT)
+    translations_dir, evaluations_dir, reports_dir = ensure_subdirs(args.output, run_date)
 
     translation_rc = run_translation_step(
         input_path=args.input,

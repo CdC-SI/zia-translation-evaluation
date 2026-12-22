@@ -140,9 +140,11 @@ class TranslationError(BaseModel):
 
 
 class Comparison(BaseModel):
-    original: str = Field(min_length=1, description="Source text for this segment. Must never be empty.")
+    original: str = Field(
+        description="Source text for this segment; empty for a wholly added segment."
+    )
     final_translation: str = Field(
-        min_length=1, description="Translated text for this segment. Must never be empty."
+        description="Translated text for this segment; empty for a wholly omitted segment."
     )
 
 

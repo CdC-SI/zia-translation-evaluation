@@ -26,8 +26,11 @@ _PAGE_BREAK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Any remaining HTML tags (defensive: strip generically, not just page breaks).
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# Any remaining HTML tags (defensive: strip generically, not just page
+# breaks). Requires an actual tag shape (an optional '/' then a letter
+# immediately after '<') so ordinary comparison text like "x < 5 et y > 3"
+# is never mistaken for a tag and its visible words stripped away.
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
 
 # Markdown inline links (``[label](url "title")``) and images
 # (``![alt](url "title")``): keep only the visible label/alt text and drop
@@ -56,6 +59,35 @@ _MD_MARKERS_RE = re.compile(r"[#*_~`]+")
 # from any script, including accented Latin, Turkish ı/İ/ğ/ş/ç/ö/ü and
 # Serbo-Croatian č/ć/š/ž/đ), so no explicit ASCII ranges are needed.
 _WORD_RE = re.compile(r"\w+(?:[-'’]\w+)*", re.UNICODE)
+
+
+def count_plain_words(text: str) -> int:
+    """Return a deterministic word count for plain (non-Markdown) ``text``.
+
+    Use this for text extracted directly from a document's native text
+    layer (PyMuPDF) or via OCR — ordinary prose, not pipeline-produced
+    Markdown. Unlike ``count_translation_words``, no Markdown/HTML cleanup
+    is applied here: that cleanup targets pipeline-generated syntax and
+    would otherwise corrupt ordinary prose that happens to contain
+    ``< > # * _ ~ ` `` characters (e.g. "Si x < 5 et y > 3 alors continuer"
+    would lose "5 et y" to the HTML-tag stripper).
+
+    Steps:
+        1. Normalize to NFC (Unicode Normalization Form C) — see
+           ``count_translation_words`` for why this matters.
+        2. Count runs of Unicode word characters, treating a single internal
+           apostrophe or hyphen as part of the same word.
+
+    Args:
+        text: Raw plain text for a single page.
+
+    Returns:
+        The number of words found.
+    """
+    if not text:
+        return 0
+    cleaned = unicodedata.normalize("NFC", text)
+    return len(_WORD_RE.findall(cleaned))
 
 
 def count_translation_words(text: str) -> int:

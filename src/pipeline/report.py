@@ -213,13 +213,21 @@ def compute_sample_reliability(total_words: int) -> str:
 
 
 def detect_strategy(name: str) -> str:
-    """Parse the pipeline strategy tag ("Dual" / "Single") from a filename."""
+    """Parse the pipeline strategy tag ("Dual" / "Single") from a filename.
+
+    Filenames are built as ``{stem}_target-{language}_{strategy}_{date}{suffix}``.
+    Only the segment immediately following the *last* ``_target-<language>_``
+    marker is treated as the strategy — searching the entire filename would
+    let the arbitrary source-stem text (e.g. an original named
+    ``form_dual_copy...``) override the actual strategy used.
+    """
     stem = name.lower()
-    if "_dual_" in stem:
-        return "Dual"
-    if "_single_" in stem:
-        return "Single"
-    return "Unknown"
+    idx = stem.rfind("_target-")
+    if idx == -1:
+        return "Unknown"
+    parts = stem[idx + len("_target-"):].split("_", 2)
+    strategy = parts[1] if len(parts) > 1 else ""
+    return {"dual": "Dual", "single": "Single"}.get(strategy, "Unknown")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
