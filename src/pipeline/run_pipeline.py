@@ -27,7 +27,7 @@ ever aggregates evaluations produced by the current run.
 
 Example
 -------
-    python src/pipeline/run_pipeline.py \\
+    uv run src/pipeline/run_pipeline.py \\
         -i data/pdf \\
         -l fr it de \\
         -s single dual \\
@@ -37,7 +37,6 @@ Example
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
 import sys
 from datetime import datetime
@@ -53,8 +52,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from src.pipeline import evaluation, report, translation
-
-DATE_FORMAT = "%Y%m%d_%H%M%S"
+from src.pipeline.common import DATE_FORMAT, configure_logging
 
 TRANSLATIONS_SUBDIR = "translations"
 EVALUATIONS_SUBDIR = "evaluations"
@@ -77,25 +75,11 @@ def ensure_output_dir(output: Path) -> None:
 
 
 def ensure_subdirs(output: Path, run_date: str) -> tuple[Path, Path, Path]:
-    """Create this run's isolated translations/evaluations/reports sub-folders.
+    """Create ``output/run_date/{translations,evaluations,reports}``.
 
-    Nested under a ``run_date``-named directory so each invocation's
-    intermediate artifacts are isolated from any prior run sharing the same
-    ``--output`` folder — otherwise evaluation would discover every
-    historical matching translation and reporting would load every existing
-    JSON, reevaluating old translations and inflating/skewing the averages
-    with artifacts from unrelated runs.
-
-    ``run_date`` only has second precision, so two invocations sharing
-    ``--output`` and starting within the same second would otherwise reuse
-    the same ``run_dir`` and silently interleave/overwrite each other's
-    translations and evaluations. The run root is therefore created
-    atomically with ``exist_ok=False``, raising immediately if another run
-    already claimed this ``run_date`` rather than quietly sharing it.
-
-    Raises:
-        FileExistsError: if ``run_dir`` already exists (e.g. a concurrent
-            invocation started within the same second).
+    The per-run folder keeps runs sharing ``--output`` isolated. It is
+    created with ``exist_ok=False`` so two runs started in the same second
+    fail fast (``FileExistsError``) instead of overwriting each other.
     """
     run_dir = output / run_date
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -140,7 +124,7 @@ def run_translation_step(
     return rc
 
 
-async def run_evaluation_step(
+def run_evaluation_step(
     *,
     input_path: Path,
     translations_dir: Path,
@@ -158,29 +142,7 @@ async def run_evaluation_step(
         "-r", str(evaluations_dir),
         *extra_argv,
     ]
-    evaluation_args = evaluation.parse_args(argv)
-
-    # A single-file --input translated into multiple languages/strategies
-    # produces every combination as separate Markdown files in
-    # translations_dir. evaluation.run() dispatches a single original file
-    # to single-file mode, whose directory resolver picks only the newest
-    # matching Markdown file — silently evaluating just one combination.
-    # Iterate over every match explicitly instead of relying on that
-    # newest-file fallback.
-    if evaluation_args.original.is_file() and evaluation_args.translated.is_dir():
-        matches = evaluation.find_matching_translations(
-            evaluation_args.original.stem, evaluation_args.translated
-        )
-        if not matches:
-            logger.error("No matching translations found for %s", evaluation_args.original)
-            return 2
-        rc = 0
-        for translated_md in matches:
-            evaluation_args.translated = translated_md
-            rc = max(rc, await evaluation.run(evaluation_args))
-    else:
-        rc = await evaluation.run(evaluation_args)
-
+    rc = evaluation.run(evaluation.parse_args(argv))
     if rc != 0:
         logger.error("Evaluation step finished with errors (exit code %d)", rc)
     else:
@@ -196,41 +158,22 @@ def run_report_step(
 ) -> Optional[Path]:
     """Generate the final aggregated Markdown report from every evaluation JSON."""
     logger.info("generating the final report from %s -> %s", evaluations_dir, reports_dir)
-    md_output_path = reports_dir / f"report_{run_date}.md"
-    html_output_path = md_output_path.with_suffix(".html")
-
-    evaluations = report.load_evaluations(evaluations_dir)
-    if not evaluations:
-        logger.error(
-            "No evaluation reports found in %s; skipping report generation.",
-            evaluations_dir,
-        )
-        return None
-
-    entries = report.build_report_entries(evaluations)
+    entries = report.build_report_entries(report.load_evaluations([evaluations_dir]))
     if not entries:
         logger.error(
-            "No valid MQM page data found in any evaluation report under %s; "
-            "skipping report generation.",
+            "No valid evaluation reports in %s; skipping report generation.",
             evaluations_dir,
         )
         return None
 
-    report.generate_markdown_report(
-        evaluations_dir,
-        output_path=md_output_path,
-        html_output_path=html_output_path,
-    )
-    logger.info(
-        "Report generation completed successfully -> %s and %s",
-        md_output_path, html_output_path,
-    )
-    return md_output_path
+    md_path = reports_dir / f"report_{run_date}.md"
+    report.write_report(entries, md_path)
+    return md_path
 
 
 # --- Orchestration -------------------------------------------------------------
 
-async def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace) -> int:
     ensure_output_dir(args.output)
     run_date = datetime.now().strftime(DATE_FORMAT)
     translations_dir, evaluations_dir, reports_dir = ensure_subdirs(args.output, run_date)
@@ -244,7 +187,7 @@ async def run(args: argparse.Namespace) -> int:
         extra_argv=args.translation_arg,
     )
 
-    evaluation_rc = await run_evaluation_step(
+    evaluation_rc = run_evaluation_step(
         input_path=args.input,
         translations_dir=translations_dir,
         evaluations_dir=evaluations_dir,
@@ -342,13 +285,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)-7s %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    configure_logging(args.verbose)
     try:
-        return asyncio.run(run(args))
+        return run(args)
     except (FileNotFoundError, NotADirectoryError, FileExistsError) as exc:
         logger.error(str(exc))
         return 2

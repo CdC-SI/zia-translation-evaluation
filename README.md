@@ -82,6 +82,8 @@ uv run src/pipeline/translation.py --input <file-or-folder> --target-language <l
 uv run src/pipeline/evaluation.py --original <file-or-folder> --translated <file-or-folder> --result-dir <folder>
 ```
 
+When `--translated` is a folder, every matching translation of each original (all languages and strategies) is evaluated. A single translated `.md` file can only be paired with a single original.
+
 ### Generate a report
 
 ```bash
@@ -98,6 +100,7 @@ src/pipeline/
     run_pipeline.py       # Chains the three stages above
     word_count.py         # Deterministic word counting used by evaluation.py
     schemas.py            # Shared data models
+    common.py             # Shared helpers: file naming, input discovery, logging
 docs/
     command_examples.md   # More CLI examples
 ```
