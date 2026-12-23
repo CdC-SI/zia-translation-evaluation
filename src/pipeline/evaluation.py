@@ -306,7 +306,7 @@ def split_markdown_pages(
     return pages
 
 
-def _ocr_fallback_word_count(page: "fitz.Page", *, dpi: int) -> int:
+def _ocr_fallback_word_count(page: "fitz.Page", *, dpi: int) -> Optional[int]:
     """Return a Tesseract-OCR-based word count for a page with no native text
     layer (e.g. a scanned PNG/JPEG original).
 
@@ -320,8 +320,12 @@ def _ocr_fallback_word_count(page: "fitz.Page", *, dpi: int) -> int:
     denominator comparable across strategies, just like the native-text-
     layer case.
 
-    Returns ``0`` if OCR is unavailable or fails for any reason, in which
-    case the caller falls back to the translated word count as before.
+    Returns ``None`` if OCR is unavailable or fails for any reason — distinct
+    from an explicit, successfully measured ``0`` (a page OCR confirms has no
+    text at all). Collapsing both cases to ``0`` would let an unmeasured page
+    masquerade as a confirmed-blank one; the caller must fall back to the
+    translated word count only for the former, and preserve ``0`` as-is for
+    the latter.
     """
     try:
         ocr_textpage = page.get_textpage_ocr(dpi=dpi, full=True)
@@ -333,11 +337,11 @@ def _ocr_fallback_word_count(page: "fitz.Page", *, dpi: int) -> int:
             "count, which is not strategy-independent for 'dual' output.",
             page.number + 1, exc,
         )
-        return 0
+        return None
     return count_plain_words(ocr_text)
 
 
-def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, int]]:
+def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, Optional[int]]]:
     """Render every page of ``path`` to a PNG and return base64-encoded strings.
 
     Accepts either a PDF (rendered page by page) or a PNG (opened by PyMuPDF
@@ -356,21 +360,26 @@ def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, int]]
     text (as the "dual" strategy does), so single- and dual-strategy scores
     remain comparable even for scanned inputs.
 
+    ``source_word_count`` is ``None`` only when OCR itself was unavailable
+    or failed — a page OCR confirms as genuinely text-free is reported as an
+    explicit ``0``, not ``None``, so callers can tell a confirmed-blank
+    original apart from one whose word count simply could not be measured.
+
     Returns a list of ``(page_num, b64_png, source_word_count)`` tuples
     (1-based).
     """
-    pages: list[tuple[int, str, int]] = []
+    pages: list[tuple[int, str, Optional[int]]] = []
     with fitz.open(path) as doc:
         for index, page in enumerate(doc, start=1):
             matrix = fitz.Matrix(dpi / 72, dpi / 72)
             pixmap = page.get_pixmap(matrix=matrix)
             png_bytes = pixmap.tobytes("png")
-            b64 = base64.b64encode(png_bytes).decode("ascii")
-            source_word_count = count_plain_words(page.get_text())
+            source_word_count: Optional[int] = count_plain_words(page.get_text())
             if source_word_count == 0:
                 source_word_count = _ocr_fallback_word_count(page, dpi=dpi)
+            b64 = base64.b64encode(png_bytes).decode("ascii")
             logger.debug(
-                "Rendered page %d of %s at %d DPI (%d bytes PNG, %d source word(s))",
+                "Rendered page %d of %s at %d DPI (%d bytes PNG, %s source word(s))",
                 index, path.name, dpi, len(png_bytes), source_word_count,
             )
             pages.append((index, b64, source_word_count))
@@ -660,7 +669,7 @@ def write_raw_failure(
 async def evaluate_pair(
     *,
     original: Path,
-    original_pages: list[tuple[int, str, int]],
+    original_pages: list[tuple[int, str, Optional[int]]],
     translated_md: Path,
     system_prompt: str,
     run_date: str,
@@ -727,12 +736,18 @@ async def evaluate_pair(
         # (which embeds a copy of the source text alongside the translation).
         # Fall back to the translated word count only when the original has
         # no extractable text layer (e.g. a scanned PNG/JPEG original).
-        if source_word_count > 0:
+        if source_word_count is not None:
+            # A measured value — including an explicit 0 confirmed by OCR on
+            # a genuinely text-free page — is authoritative and must be kept
+            # as-is. Falling back to the translated word count here would
+            # normalize against the judge's (possibly hallucinated) output
+            # instead of the actual source content.
             word_count = source_word_count
         else:
             logger.debug(
-                "Page %d: no extractable source text layer; falling back to "
-                "translated word count (%d) as the MQM denominator.",
+                "Page %d: source word count could not be measured (OCR "
+                "unavailable); falling back to translated word count (%d) "
+                "as the MQM denominator.",
                 page_num, trans_word_count,
             )
             word_count = trans_word_count

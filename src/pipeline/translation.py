@@ -447,12 +447,16 @@ def collect_text_translation(response: requests.Response) -> Tuple[Dict[int, str
     are incremental chunks meant for live display and are intentionally
     ignored here). Raises ``TranslationStreamError`` if the server emits an
     ``error`` event, if the stream ends without ever sending a ``complete``
-    event, or if any page number in ``1..total_pages`` never received a
+    event, if any page number in ``1..total_pages`` never received a
     ``page`` event (including one dropped because its SSE payload was
     malformed) -- such a gap is client-side data loss, not an empty page, and
-    must not be silently scored by evaluation as a translation omission. A
-    page whose ``page`` event explicitly carries ``text: ""`` is still
-    accepted as a legitimately empty page.
+    must not be silently scored by evaluation as a translation omission --
+    or if a ``page`` event's payload is missing its ``text`` field (or
+    carries a non-string one). A page whose ``page`` event explicitly
+    carries ``text: ""`` is still accepted as a legitimately empty page;
+    only an outright missing/malformed ``text`` field is rejected, since
+    defaulting that to ``""`` would turn missing response data into a
+    silently "successful" empty translation.
     """
     pages_text: Dict[int, str] = {}
     total_pages: Optional[int] = None
@@ -467,7 +471,9 @@ def collect_text_translation(response: requests.Response) -> Tuple[Dict[int, str
 
     for event, payload in parse_sse_stream(response.iter_lines(decode_unicode=True)):
         if event == "page":
-            pages_text[int(payload["pageNumber"])] = payload.get("text", "")
+            if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+                raise TranslationStreamError("page event must contain a string 'text' field")
+            pages_text[int(payload["pageNumber"])] = payload["text"]
         elif event == "complete":
             total_pages = int(payload["totalPages"])
         elif event == "error":

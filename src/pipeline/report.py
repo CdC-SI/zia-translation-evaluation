@@ -495,9 +495,30 @@ def build_report_entries(loaded: "list[tuple[str, Any]]") -> "list[ReportEntry]"
             )
             continue
 
+        rejected_page_count = len(pages) - len(processed_pages)
+        if rejected_page_count:
+            # At least one page could not be processed (malformed, missing
+            # required fields, or raised while processing). Scoring the
+            # remaining pages as if they were the whole document would
+            # silently present a partial evaluation as a complete, passing
+            # one — e.g. a two-page document with one clean page and one
+            # rejected page would otherwise report a clean 100/PASS despite
+            # never having evaluated the second page at all. Forcing
+            # ``total_words`` to ``None`` here makes
+            # ``compute_document_mqm_score`` treat the document as
+            # unscorable, regardless of what the successfully processed
+            # pages would have scored on their own.
+            logger.warning(
+                "Report %r has %d rejected page(s) out of %d; marking the "
+                "document unscorable instead of scoring only the valid pages.",
+                name, rejected_page_count, len(pages),
+            )
+
         word_counts = [p["word_count"] for p in processed_pages]
         total_words: Optional[int] = (
-            None if any(w is None for w in word_counts) else sum(word_counts)
+            None
+            if rejected_page_count or any(w is None for w in word_counts)
+            else sum(word_counts)
         )
         total_penalty = sum(p["total_penalty"] for p in processed_pages)
         minor = sum(p["minor_count"] for p in processed_pages)
