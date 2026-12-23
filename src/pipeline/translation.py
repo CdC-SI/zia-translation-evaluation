@@ -473,16 +473,26 @@ def collect_text_translation(response: requests.Response) -> Tuple[Dict[int, str
         if event == "page":
             if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
                 raise TranslationStreamError("page event must contain a string 'text' field")
-            pages_text[int(payload["pageNumber"])] = payload["text"]
+            page_number = payload.get("pageNumber")
+            if type(page_number) is not int or page_number <= 0:
+                raise TranslationStreamError("page event must contain a positive integer 'pageNumber'")
+            pages_text[page_number] = payload["text"]
         elif event == "complete":
-            total_pages = int(payload["totalPages"])
+            if not isinstance(payload, dict):
+                raise TranslationStreamError("complete event must contain an object payload")
+            total_pages = payload.get("totalPages")
+            if type(total_pages) is not int or total_pages <= 0:
+                raise TranslationStreamError("complete event must contain a positive integer 'totalPages'")
         elif event == "error":
-            raise TranslationStreamError(payload.get("message", "stream reported an error"))
+            message = payload.get("message") if isinstance(payload, dict) else None
+            raise TranslationStreamError(message if isinstance(message, str) else "stream reported an error")
         # "token" events are ignored: production only needs the final per-page text.
 
     if total_pages is None:
         raise TranslationStreamError("stream ended without a 'complete' event")
 
+    if any(page_number > total_pages for page_number in pages_text):
+        raise TranslationStreamError("stream contains page numbers outside the declared 'totalPages'")
     for page_number in range(1, total_pages + 1):
         if page_number not in pages_text:
             raise TranslationStreamError(
