@@ -377,9 +377,14 @@ def _process_page(page: Any, source_name: str) -> Optional[dict[str, Any]]:
                 continue
             segment_id = segment.get("segment_id", "unknown")
 
-            for err in segment.get("errors") or []:
+            raw_errors = segment.get("errors", [])
+            if not isinstance(raw_errors, list):
+                logger.warning("Skipping page in %r: errors must be a list.", source_name)
+                return None
+            for err in raw_errors:
                 if not isinstance(err, dict):
-                    continue
+                    logger.warning("Skipping page in %r: invalid error entry.", source_name)
+                    return None
 
                 severity = str(err.get("severity") or "").upper()
                 if severity == "MINOR":
