@@ -389,10 +389,19 @@ def _process_page(page: Any, source_name: str) -> Optional[dict[str, Any]]:
                 elif severity == "CRITICAL":
                     critical += 1
                 else:
+                    # An unrecognized severity can't be weighted into
+                    # `total_penalty`, so silently treating it as zero-penalty
+                    # would both understate the document's score and make the
+                    # error vanish from every severity breakdown table. The
+                    # whole page is rejected instead -- `build_report_entries`
+                    # already marks a document unscorable when any page is
+                    # rejected, rather than presenting a partial document as a
+                    # valid passing score.
                     logger.warning(
-                        "Unrecognized severity %r for error %s in %r.",
+                        "Unrecognized severity %r for error %s in %r; skipping page.",
                         severity, err.get("error_id", "?"), source_name,
                     )
+                    return None
 
                 location = err.get("location")
                 if isinstance(location, dict):
@@ -420,7 +429,17 @@ def _process_page(page: Any, source_name: str) -> Optional[dict[str, Any]]:
             major = int(mqm_score.get("major_count") or 0)
             critical = int(mqm_score.get("critical_count") or 0)
         except (TypeError, ValueError):
-            minor = major = critical = 0
+            # A malformed count (e.g. critical_count: 1, minor_count:
+            # "invalid") can't be trusted to compute total_penalty --
+            # silently resetting every count to zero would turn a page with
+            # a real critical error into a clean, passing zero-penalty page.
+            # Reject the whole page instead, so malformed measurement data
+            # is never presented as a valid evaluation.
+            logger.warning(
+                "Skipping page %r in %r: invalid MQM severity counts.",
+                page.get("document_id", "unknown"), source_name,
+            )
+            return None
 
     total_penalty = (
         minor * SEVERITY_WEIGHTS["MINOR"]
