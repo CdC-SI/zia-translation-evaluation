@@ -267,15 +267,22 @@ def _bold(value: Any) -> str:
     return f"**{value}**"
 
 
+# Backslash-escape Markdown link/image delimiters (and the backslash itself,
+# so an existing one can't cancel an escape) plus the table cell separator.
+_MD_CELL_ESCAPES = str.maketrans({c: "\\" + c for c in "\\[]()!|"})
+
+
 def _escape_cell(value: Any) -> str:
     """Make a value safe for a Markdown table cell.
 
-    Excerpts and judge output are untrusted and may contain raw HTML that
-    Markdown passes through and the Bleach allowlist (``<b>``, ``<table>``,
-    headings...) would keep, so it is HTML-escaped here to stay inert text.
+    Excerpts and judge output are untrusted. Raw HTML is HTML-escaped
+    (Markdown passes it through and the Bleach allowlist would keep tags
+    like ``<b>``/``<table>``), and Markdown link/image syntax is
+    backslash-escaped so ``![x](url)`` stays literal text in both the .md
+    and .html reports.
     """
-    text = "" if value is None else escape(str(value))
-    text = text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+    text = "" if value is None else escape(str(value).translate(_MD_CELL_ESCAPES))
+    text = text.replace("\n", " ").replace("\r", " ")
     return text.strip()
 
 
@@ -297,7 +304,7 @@ def _render_run_metadata_line(entries: list[ReportEntry]) -> str:
     values across reports are joined with ``/`` so drift stays visible."""
     def _unique_values(values: list[Any]) -> str:
         unique = sorted({str(v) for v in values if v is not None and str(v) != ""})
-        return " / ".join(unique) if unique else "—"
+        return " / ".join(_escape_cell(v) for v in unique) if unique else "—"
 
     judge_model = _unique_values([e.judge_model for e in entries])
     prompt_hash = _unique_values([e.prompt_hash for e in entries])
@@ -305,7 +312,7 @@ def _render_run_metadata_line(entries: list[ReportEntry]) -> str:
 
     return (
         f"**Judge model:** {judge_model}  ·  "
-        f"**Prompt hash:** `{prompt_hash}`  ·  "
+        f"**Prompt hash:** {prompt_hash}  ·  "
         f"**Temperature:** {temperature}"
     )
 
@@ -399,7 +406,7 @@ def render_report_section(entry: ReportEntry) -> str:
         calculation = ["No words and no penalties: score is 100 (PASS)."]
 
     lines = [
-        f"## 📄 {entry.name}",
+        f"## 📄 {_escape_cell(entry.name)}",
         "",
         f"**Strategy:** {entry.strategy}  ",
         f"**Document MQM Score:** {_score_display(entry)}  |  "

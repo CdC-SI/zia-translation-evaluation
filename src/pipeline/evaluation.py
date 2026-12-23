@@ -162,8 +162,8 @@ def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, Optio
     ``source_word_count`` is the text-layer count, OCR-checked when the layer
     is empty or the page embeds an image (a scanned body behind a selectable
     page number would otherwise give a near-zero denominator); the larger of
-    the two is kept. It is ``None`` only when the text layer is empty and
-    OCR failed.
+    the two is kept. It is ``None`` when that OCR check was needed but
+    failed, so the caller falls back to the translated page's count.
     """
     pages: list[tuple[int, str, Optional[int]]] = []
     with fitz.open(path) as doc:
@@ -176,10 +176,12 @@ def render_original_pages(path: Path, *, dpi: int) -> list[tuple[int, str, Optio
             source_word_count: Optional[int] = native_word_count
             if native_word_count == 0 or has_embedded_image:
                 ocr_word_count = _ocr_fallback_word_count(page, dpi=dpi)
-                if ocr_word_count is not None:
-                    source_word_count = max(native_word_count, ocr_word_count)
-                elif native_word_count == 0:
-                    source_word_count = None  # nothing could be measured
+                # If OCR fails, the unverified text layer may hold only a page
+                # number, so the source count is treated as unavailable.
+                source_word_count = (
+                    None if ocr_word_count is None
+                    else max(native_word_count, ocr_word_count)
+                )
             b64 = base64.b64encode(png_bytes).decode("ascii")
             logger.debug(
                 "Rendered page %d of %s at %d DPI (%d bytes PNG, %s source word(s))",
@@ -487,6 +489,12 @@ def evaluate_pair(
     return 0
 
 
+def openai_base_url(url: str) -> str:
+    """Return ``url`` ending in exactly one ``/v1`` (accepts it with or without)."""
+    url = url.rstrip("/")
+    return url if url.endswith("/v1") else f"{url}/v1"
+
+
 def run(args: argparse.Namespace) -> int:
     """Evaluate every original against its matching translation(s).
 
@@ -535,7 +543,7 @@ def run(args: argparse.Namespace) -> int:
 
     http_client = httpx.Client(verify=args.ca_bundle or True, timeout=args.request_timeout)
     with OpenAI(
-        base_url=f"{args.base_url.rstrip('/')}/v1",
+        base_url=openai_base_url(args.base_url),
         api_key=args.api_key,
         http_client=http_client,
     ) as client:
@@ -621,7 +629,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "-u",
         "--base-url",
         default=LLM_JUDGE_URL,
-        help="Base URL of the OpenAI-compatible (vLLM) endpoint.",
+        help="Base URL of the OpenAI-compatible (vLLM) endpoint, with or "
+        "without the trailing /v1.",
     )
     parser.add_argument(
         "-m",

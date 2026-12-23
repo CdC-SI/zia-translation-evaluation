@@ -158,6 +158,7 @@ class Metadata(LLMMetadata):
     """Full stored metadata, including fields stamped in by the pipeline."""
     translation_word_count: int = Field(
         ge=0,
+        strict=True,
         description=(
             "MQM score denominator, computed by the pipeline from the source "
             "page (text layer / OCR), falling back to the translated page."

@@ -1,9 +1,12 @@
 import json
 
+import pytest
+
 from src.pipeline.report import (
     build_report_entries,
     generate_markdown_report,
     load_evaluations,
+    markdown_to_html,
 )
 
 
@@ -84,10 +87,20 @@ def test_invalid_files_are_skipped(tmp_path):
     del bad_page["metadata"]["judge_model"]
     _write(tmp_path / "missing_field.json", [bad_page])
     _write(tmp_path / "empty.json", [])
+    null_segment = _page(1, 100, [])
+    null_segment["segments"] = [None]
+    _write(tmp_path / "null_segment.json", [null_segment])
 
     loaded = load_evaluations([tmp_path])
 
     assert [name for name, _ in loaded] == ["good_target-fr_dual_x.json"]
+
+
+@pytest.mark.parametrize("words", [-1, 0.5, 1.0, True, "5", None])
+def test_invalid_word_counts_are_rejected(tmp_path, words):
+    _write(tmp_path / "doc.json", [_page(1, 100, []), _page(2, words, [])])
+
+    assert load_evaluations([tmp_path]) == []
 
 
 def test_zero_words_scoring(tmp_path):
@@ -110,3 +123,37 @@ def test_markdown_escapes_untrusted_excerpts(tmp_path):
 
     assert "&lt;b&gt;b&lt;/b&gt;" in markdown
     assert "<b>b</b>" not in markdown
+
+
+def test_markdown_links_and_images_stay_literal(tmp_path):
+    page = _page(1, 100, ["MINOR"])
+    location = page["segments"][0]["errors"][0]["location"]
+    location["source_substring"] = "![scan](https://example.test/track)"
+    location["target_substring"] = "\\[click](https://example.test/x)"
+    _write(tmp_path / "doc_target-fr_dual_x.json", [page])
+
+    markdown = generate_markdown_report(build_report_entries(load_evaluations([tmp_path])))
+    html = markdown_to_html(markdown)
+
+    assert "\\!\\[scan\\]\\(https://example.test/track\\)" in markdown
+    assert "\\\\\\[click\\]\\(https://example.test/x\\)" in markdown
+    assert "<img" not in html
+    assert "example.test" in html and 'href="https://example.test' not in html
+    assert "![scan](https://example.test/track)" in html
+    assert "\\[click](https://example.test/x)" in html
+
+
+def test_filename_and_metadata_are_escaped(tmp_path):
+    page = _page(1, 100, [])
+    page["metadata"]["judge_model"] = "<script>x</script>"
+    page["metadata"]["prompt_hash"] = "`<table>`"
+    _write(tmp_path / "<table>.json", [page])
+
+    markdown = generate_markdown_report(build_report_entries(load_evaluations([tmp_path])))
+    html = markdown_to_html(markdown)
+
+    assert "## 📄 &lt;table&gt;.json" in markdown
+    assert html.count("<table>") == markdown_to_html(
+        generate_markdown_report([])
+    ).count("<table>") + 1  # only the summary table is added
+    assert "<script>" not in html and "&lt;script&gt;" in html
