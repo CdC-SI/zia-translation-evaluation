@@ -594,8 +594,19 @@ def _bold(value: Any) -> str:
 
 
 def _escape_cell(value: Any) -> str:
-    """Sanitize a value for safe embedding inside a Markdown table cell."""
-    text = "" if value is None else str(value)
+    """Sanitize a value for safe embedding inside a Markdown table cell.
+
+    Document excerpts and LLM judge output are untrusted and may contain raw
+    HTML (e.g. ``<b>mot</b>``, or a stray closing ``</table>``/heading tag).
+    `markdown.markdown()` passes HTML embedded in Markdown source through
+    unchanged, so without escaping here such content renders as live
+    formatting or structural markup instead of literal evidence text -- and
+    the later Bleach sanitization pass in `markdown_to_html()` permits the
+    very tags that would do this (it allowlists `<b>`, `<table>`, headings,
+    etc. for the report's *own* formatting), so it does not catch this.
+    Escaping the raw value here keeps it as inert text instead.
+    """
+    text = "" if value is None else escape(str(value))
     text = text.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
     return text.strip()
 
