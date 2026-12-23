@@ -433,6 +433,8 @@ def _process_page(page: Any, source_name: str) -> Optional[dict[str, Any]]:
             minor = int(mqm_score.get("minor_count") or 0)
             major = int(mqm_score.get("major_count") or 0)
             critical = int(mqm_score.get("critical_count") or 0)
+            if min(minor, major, critical) < 0:
+                raise ValueError("MQM severity counts must be nonnegative")
         except (TypeError, ValueError):
             # A malformed count (e.g. critical_count: 1, minor_count:
             # "invalid") can't be trusted to compute total_penalty --
